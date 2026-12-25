@@ -1,0 +1,10 @@
+.env
+*.pem
+*.key
+*key*.txt
+*.db
+*.log
+__pycache__/
+.pytest_cache/
+.venv/
+previous_version/

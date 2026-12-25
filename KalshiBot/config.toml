@@ -1,0 +1,34 @@
+# ---- What to trade ----
+# Others: KXETH15M KXSOL15M KXXRP15M KXDOGE15M ... BTC has the most liquidity.
+series = ["KXBTC15M"]
+
+# ---- Money limits ----
+# Paper trading ignores the daily and total loss limits, so a bad run is measured in full.
+bankroll = 200.0            # dollars the bot sizes against; live uses the smaller of this and your balance
+max_risk_per_trade = 1.0    # most a single window can lose, fees included
+max_daily_loss = 5.0        # stops opening trades for the rest of the day (your local day)
+max_total_loss = 20.0       # stops opening trades until you raise this
+kelly_fraction = 0.10       # share of the full Kelly bet; higher = bigger swings
+
+# ---- When to trade ----
+min_edge = 0.02             # required expected profit per $1 contract, AFTER fees
+model_weight = 0.6          # 1.0 = trust the model only, 0.0 = trust the market price only
+max_disagreement = 0.25     # model and market further apart than this = assume bad data, skip
+min_price = 0.10            # skip long shots
+max_price = 0.90            # skip near-certainties (one loss wipes out many wins)
+max_spread = 0.03
+min_seconds_left = 20
+max_seconds_left = 840
+confirmations = 2           # the signal must hold for this many checks in a row
+
+# ---- Model ----
+vol_multiplier = 1.10       # widens the model's uncertainty (real moves have fat tails)
+vol_window_seconds = 1800
+min_history_seconds = 600   # price history needed before the first trade
+
+# ---- Running ----
+poll_seconds = 1.0
+paper_latency_seconds = 1.0 # paper orders wait this long, then fill only if the price is still there
+paper_depth_share = 0.5     # paper fills at most this share of the size shown
+fee_rate = 0.07             # taker fee = rate x multiplier x contracts x price x (1 - price)
+database = "trades.db"
