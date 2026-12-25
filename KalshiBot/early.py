@@ -24,11 +24,15 @@ class EarlyTest:
         store.tests_resume()
 
     def prices(self, t, book, rate):
-        """Called on every look at the order book. Orders act on the NEXT look, not the same one."""
+        """Called on every look at the order book. Orders act about a second later, like real ones."""
         share = self.cfg["paper_depth_share"]
-        want = self.waiting.pop(t, None)
+        now, delay = self.clock(), 0.9 * self.cfg["paper_latency_seconds"]
+        want = self.waiting.get(t)
         if want:
-            sig, n = want
+            sig, n, asked = want
+            if now - asked < delay:
+                return
+            del self.waiting[t]
             n = min(n, int(book.size(sig.side) * share))
             if book.cost(sig.side) <= sig.price + 1e-9 and n > 0:
                 price = book.cost(sig.side)
@@ -46,14 +50,17 @@ class EarlyTest:
         for plan in ("quick", "cut"):
             if plan in o["orders"].get("done", ()):
                 continue
-            limit = o["orders"].pop(plan, None)
+            limit, asked = o["orders"].get(plan, (None, 0))
+            if limit is not None and now - asked < delay:
+                continue
+            o["orders"].pop(plan, None)
             if limit is not None and sell >= limit - 1e-9:
                 self.store.test_sold(o["id"], plan, gain)
                 o["orders"].setdefault("done", set()).add(plan)
             elif gain >= WIN * o["n"] - 1e-9:
-                o["orders"][plan] = sell
+                o["orders"][plan] = (sell, now)
             elif plan == "cut" and gain <= -CUT * o["n"]:
-                o["orders"][plan] = 0.0   # get out at whatever the next price is
+                o["orders"][plan] = (0.0, now)   # get out at whatever the next price is
 
     def signal(self, t, sig, rate, size):
         """Same entry rule as the bot: the signal has to hold for a few looks in a row."""
@@ -62,12 +69,9 @@ class EarlyTest:
         if not sig:
             self.streak.pop(t, None)
             return
-        side, n = self.streak.get(t, (sig.side, 0))
-        n = n + 1 if side == sig.side else 1
-        self.streak[t] = (sig.side, n)
-        if n >= self.cfg["confirmations"]:
+        if model.confirmed(self.streak, t, sig.side, self.clock(), self.cfg["confirmations"]):
             self.streak.pop(t)
             count = model.size_order(sig, self.cfg["bankroll"], float("inf"),
                                      size * self.cfg["paper_depth_share"], self.cfg, rate)
             if count:
-                self.waiting[t] = (sig, count)
+                self.waiting[t] = (sig, count, self.clock())

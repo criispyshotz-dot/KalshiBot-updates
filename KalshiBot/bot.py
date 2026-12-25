@@ -82,12 +82,53 @@ def load_signer():
     return Signer(env["KALSHI_KEY_ID"], path.read_bytes())
 
 
+class LiveBooks:
+    """Uses the streamed order book only while it keeps agreeing with Kalshi's normal price check."""
+    CHECK_EVERY, TOLERANCE = 10, 0.02
+
+    def __init__(self, api, stream, clock):
+        self.api, self.stream, self.clock = api, stream, clock
+        self.checked, self.misses, self.live, self.last = {}, {}, None, clock()
+
+    def get(self, ticker):
+        if not self.stream:
+            return self.api.book(ticker)
+        self.stream.watch(ticker)
+        fast = self.stream.book(ticker)
+        if fast and self.clock() - self.checked.get(ticker, -1e9) < self.CHECK_EVERY:
+            return self.note(fast, True)
+        slow = self.api.book(ticker)
+        if fast and slow:
+            fast = self.stream.book(ticker) or fast   # as close in time to the check as possible
+            if max(abs(fast.yes_bid - slow.yes_bid), abs(fast.yes_ask - slow.yes_ask)) <= self.TOLERANCE + 1e-9:
+                self.checked[ticker], self.misses[ticker] = self.clock(), 0
+            else:
+                self.checked.pop(ticker, None)
+                self.misses[ticker] = self.misses.get(ticker, 0) + 1
+                if self.misses[ticker] == 5:
+                    self.stream.restart()
+        return self.note(slow, bool(fast) and ticker in self.checked)
+
+    def note(self, book, live):
+        now = self.clock()
+        if live:
+            self.last = now
+        if live and not self.live:
+            self.live = True
+            log.info("Live price stream is on")
+        elif not live and self.live is not False and now - self.last > 30:
+            self.live = False
+            log.info("Live price stream is off, checking prices once a second instead")
+        return book
+
+
 class Bot:
-    def __init__(self, mode, cfg, api, feed, store, clock=time.time, sleep=time.sleep):
+    def __init__(self, mode, cfg, api, feed, store, clock=time.time, sleep=time.sleep, stream=None):
         self.mode, self.cfg, self.api, self.feed, self.store = mode, cfg, api, feed, store
         self.clock, self.sleep = clock, sleep
         self.markets, self.rates, self.streak = {}, {}, {}
         self.done, self.said, self.settle_at = set(), {}, 0
+        self.books = LiveBooks(api, stream, clock)
         self.early = EarlyTest(store, cfg, clock)
         self.stop = threading.Event()
         self.state, self.now_on = {}, None   # what the desktop app shows, per series
@@ -160,15 +201,15 @@ class Bot:
     def step(self, series):
         self.now_on = series
         m = self.current(series)
-        self.show(window=m, model=None, **({} if m else {"up": None, "down": None}))
+        self.show(window=m, model=None, **({} if m else dict.fromkeys(("up", "down", "up_size", "down_size"))))
         if not m:
             return self.say(series, "no open window")
         t, left = m["ticker"], m["close"] - self.clock()
-        book = self.api.book(t)
+        book = self.books.get(t)
         if not book:
             self.streak[t] = 0
             return self.say(t, "order book is empty on one side")
-        self.show(up=book.cost("yes"), down=book.cost("no"))
+        self.show(up=book.cost("yes"), down=book.cost("no"), up_size=book.size("yes"), down_size=book.size("no"))
         rate = self.rates[series]
         self.test(self.early.prices, t, book, rate)
         p, why = self.fair(series, m)
@@ -191,9 +232,7 @@ class Bot:
         if not sig:
             self.streak[t] = 0
             return self.say(t, f"watching | {left:.0f}s left, model {p:.0%}, market {book.mid:.0%}, {why}")
-        side, n = self.streak.get(t) or (sig.side, 0)
-        self.streak[t] = (sig.side, n + 1 if side == sig.side else 1)
-        if self.streak[t][1] < self.cfg["confirmations"]:
+        if not model.confirmed(self.streak, t, sig.side, self.clock(), self.cfg["confirmations"]):
             return
         self.streak[t] = 0
         self.enter(series, t, sig, book, rate)
@@ -310,7 +349,8 @@ class Bot:
                     return
                 self.guard(self.step, s)
             self.guard(self.settle)
-            self.sleep(max(0.05, self.cfg["poll_seconds"] - (self.clock() - began)))
+            pace = 0.4 if self.books.live else self.cfg["poll_seconds"]
+            self.sleep(max(0.05, pace - (self.clock() - began)))
 
     def guard(self, fn, *args):
         try:

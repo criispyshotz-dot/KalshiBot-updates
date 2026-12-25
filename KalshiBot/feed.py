@@ -22,23 +22,13 @@ def index_id(series):
     return "BRTI" if coin == "BTC" else f"{coin}USD_RTI"
 
 
-class Feed:
-    official = False
+class Stream:
+    """A connection kept alive in a background thread. Subclasses write run()."""
+    name, quiet = "price feed", False
 
-    def __init__(self, series, keep=4000):
-        self.data = {s: deque(maxlen=keep) for s in series}
+    def __init__(self):
         self.lock = threading.Lock()
         self.stopped = threading.Event()
-
-    def add(self, series, t, price):
-        with self.lock:
-            d = self.data[series]
-            if price > 0 and (not d or t > d[-1][0]):
-                d.append((t, price))
-
-    def ticks(self, series):
-        with self.lock:
-            return list(self.data[series])
 
     def start(self):
         threading.Thread(target=self._forever, daemon=True).start()
@@ -51,9 +41,34 @@ class Feed:
             try:
                 self.run()
             except Exception as e:
-                log.warning("price feed: %s: %s (reconnecting)", type(e).__name__, e)
+                if not self.stopped.is_set():
+                    log.log(logging.DEBUG if self.quiet else logging.WARNING,
+                            "%s: %s: %s (reconnecting)", self.name, type(e).__name__, e)
+            finally:
+                self.dropped()
             wait = 1 if time.time() - began > 60 else min(wait * 2, 30)
             self.stopped.wait(wait)
+
+    def dropped(self):
+        """Called whenever the connection ends."""
+
+
+class Feed(Stream):
+    official = False
+
+    def __init__(self, series, keep=4000):
+        super().__init__()
+        self.data = {s: deque(maxlen=keep) for s in series}
+
+    def add(self, series, t, price):
+        with self.lock:
+            d = self.data[series]
+            if price > 0 and (not d or t > d[-1][0]):
+                d.append((t, price))
+
+    def ticks(self, series):
+        with self.lock:
+            return list(self.data[series])
 
 
 class IndexFeed(Feed):

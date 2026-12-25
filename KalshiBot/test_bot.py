@@ -338,7 +338,7 @@ def test_stop_ends_the_loop(tmp_path):
 def early_setup(tmp_path):
     from early import EarlyTest
     st = Store(tmp_path / "e.db")
-    return st, EarlyTest(st, dict(CFG, paper_depth_share=.5), lambda: 1.0)
+    return st, EarlyTest(st, dict(CFG, paper_depth_share=.5), iter(range(1, 999)).__next__)
 
 
 def test_early_quick_win_then_hold_loses(tmp_path):
@@ -347,7 +347,7 @@ def test_early_quick_win_then_hold_loses(tmp_path):
     e.signal("T", sig, .07, 100); assert not e.waiting
     e.signal("T", sig, .07, 100); assert e.waiting
     e.prices("T", b, .07); n = e.open["T"]["n"]
-    e.signal("T", sig, .07, 100); assert not e.waiting                       # one per window
+    e.signal("T", sig, .07, 100); e.signal("T", sig, .07, 100); assert not e.waiting   # one per window
     e.prices("T", M.Book(.70, 100, .71, 100), .07)                          # decides to sell...
     assert st.run("SELECT quick FROM early_test").fetchone()[0] is None      # ...but not on that look
     e.prices("T", M.Book(.70, 100, .71, 100), .07)
@@ -440,3 +440,120 @@ def test_money_on_the_wrong_shard(tmp_path, server):
     server["reply"] = {"balance": 5893, "balance_breakdown": [{"exchange_index": 0, "balance": "58.9300"}]}
     api = Kalshi(Signer("id", pem(ed25519.Ed25519PrivateKey.generate())), server["base"])
     assert B.spendable(*api.balances(), 2) == 0 and api.balance() == 58.93
+
+
+# ---------- live streams ----------
+class FakeBook:
+    def __init__(self, book): self.b, self.resets = book, 0
+    def watch(self, t): pass
+    def book(self, t): return self.b
+    def restart(self): self.resets += 1
+
+
+def test_stream_only_used_while_it_agrees():
+    now, calls = [100.0], []
+    good, other = M.Book(.50, 10, .51, 10), M.Book(.60, 10, .61, 10)
+    class Api:
+        book_ = good
+        def book(self, t): calls.append(1); return self.book_
+    st = FakeBook(good); lb = B.LiveBooks(Api(), st, lambda: now[0])
+    lb.get("T"); assert len(calls) == 1                       # checked before it is trusted
+    for _ in range(9): now[0] += 1; lb.get("T")
+    assert len(calls) == 1 and lb.live                        # then used without asking
+    now[0] += 2; lb.get("T"); assert len(calls) == 2           # and checked again
+    st.b = other; now[0] += 11
+    for _ in range(6): assert lb.get("T") is good; now[0] += 1  # wrong stream: the real price wins
+    assert st.resets == 1
+    st.b = None; now[0] += 40; assert lb.get("T") is good; assert lb.live is False
+
+
+def test_faster_looks_do_not_confirm_faster():
+    s = {}
+    assert not any(M.confirmed(s, "T", "yes", t / 10, 2) for t in range(0, 9))
+    assert M.confirmed(s, "T", "yes", .95, 2)
+    assert not M.confirmed(s, "T", "no", 1.0, 2)
+
+
+def ws_server(handler):
+    s = serve(handler, "127.0.0.1", 0)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s, f"ws://127.0.0.1:{s.socket.getsockname()[1]}"
+
+
+def until(fn, secs=6):
+    end = time.time() + secs
+    while time.time() < end:
+        if fn(): return True
+        time.sleep(.02)
+    return False
+
+
+def test_book_stream_follows_changes_and_new_windows():
+    from stream import BookStream
+    log, conns = [], []
+    def h(ws):
+        conns.append(ws); n = [0]
+        def send(kind, **msg): n[0] += 1; ws.send(json.dumps({"type": kind, "sid": 7, "seq": n[0], "msg": msg}))
+        snap = lambda t: send("orderbook_snapshot", market_ticker=t, yes_dollars_fp=[["0.4000", "5.00"], ["0.4800", "20.00"]], no_dollars_fp=[["0.5100", "30.00"]])
+        for raw in ws:
+            m = json.loads(raw); log.append(m); p = m["params"]
+            if m["cmd"] == "subscribe":
+                ws.send(json.dumps({"id": m["id"], "type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 7}}))
+                for t in p["market_tickers"]: snap(t)
+                send("orderbook_delta", market_ticker="A", price_dollars="0.4800", delta_fp="-20.00", side="yes")
+                send("orderbook_delta", market_ticker="A", price_dollars="0.5200", delta_fp="8.00", side="no")
+            elif p["action"] == "add_markets":
+                assert p["sids"] == [7]; snap(p["market_tickers"][0])
+                if len(conns) == 1:
+                    n[0] += 1      # a message goes missing
+                    send("orderbook_delta", market_ticker="A", price_dollars="0.4100", delta_fp="1.00", side="yes")
+    s, url = ws_server(h)
+    st = BookStream(Signer("id", pem(ed25519.Ed25519PrivateKey.generate())), url)
+    st.watch("A"); st.start()
+    assert until(lambda: st.book("A") == M.Book(.40, 5, .48, 8))
+    st.watch("B")
+    assert until(lambda: len(conns) == 2 and st.book("A") and st.book("B"))   # gap: reconnected with both
+    assert sorted(log[-1]["params"]["market_tickers"]) == ["A", "B"]
+    st.heard -= 10; assert st.book("A") is None                                # silence: not trusted
+    st.stopped.set(); s.shutdown()
+
+
+def test_trade_tapes():
+    from stream import CoinbaseTape, KrakenTape
+    def cb(ws):
+        assert json.loads(ws.recv())["product_ids"] == ["BTC-USD"]
+        for m in ({"type": "subscriptions"}, {"type": "last_match", "product_id": "BTC-USD", "side": "sell", "price": "1", "size": "1"},
+                  {"type": "match", "product_id": "BTC-USD", "side": "sell", "price": "100", "size": "2"},
+                  {"type": "match", "product_id": "BTC-USD", "side": "buy", "price": "99", "size": "1"}): ws.send(json.dumps(m))
+        time.sleep(2)
+    def kr(ws):
+        ws.recv(); ws.send(json.dumps({"method": "subscribe", "success": True}))
+        ws.send(json.dumps({"channel": "trade", "type": "update", "data": [{"symbol": "BTC/USD", "side": "buy", "price": 10.0, "qty": 3.0}]}))
+        time.sleep(2)
+    for cls, h, want in ((CoinbaseTape, cb, (200, 99, 99)), (KrakenTape, kr, (30, 0, 10))):
+        s, url = ws_server(h); t = cls(["BTC"]); assert t.collect("BTC") is None
+        t.url = url; t.start()
+        assert until(lambda: t.up and sum(x[0] + x[1] for x in t.sums.values()) >= want[0] + want[1])
+        assert t.collect("BTC") == want and t.collect("BTC") == (0, 0, None)
+        t.stopped.set(); s.shutdown()
+
+
+def test_recorder_and_export(tmp_path):
+    import recorder as R, shutil, zipfile
+    s = Sim(tmp_path); s.bot.step("KXBTC15M")
+    class T:
+        stopped = threading.Event()
+        def collect(self, c): return 5.4, 2.2, 100.123
+    r = R.Recorder(s.bot, tmp_path / "recorder.db", threading.Event(), [T(), T()])
+    rows = r.rows(s.now); assert len(rows) == 1 and len(rows[0]) == len(R.COLS)
+    d = dict(zip(R.COLS, rows[0]))
+    assert d["coin"] == "BTC" and d["cb_buy"] == 5 and d["kr_price"] == 100.123 and 0 < d["up"] < 1 and d["model"] is not None
+    db = R.open_db(tmp_path / "recorder.db")
+    with db: db.executemany(f"INSERT INTO seen VALUES({','.join('?' * len(R.COLS))})", rows)
+    db.close()
+    assert R.summary(tmp_path / "recorder.db")[0] == 1
+    shutil.copy(B.HERE / "config.toml", tmp_path); (tmp_path / ".env").write_text("KALSHI_KEY_ID=secret")
+    s.store.db.close(); R.export(tmp_path, next(tmp_path.glob("paper*.db")), tmp_path / "o.zip")
+    z = zipfile.ZipFile(tmp_path / "o.zip")
+    assert set(z.namelist()) == {"seen.csv", "trades.csv", "forecasts.csv", "early_test.csv", "config.toml"}
+    assert z.read("seen.csv").decode().splitlines()[0] == ",".join(R.COLS)

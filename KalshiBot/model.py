@@ -116,6 +116,19 @@ def find_signal(p_model, book, cfg, rate):
     return best, "signal"
 
 
+def confirmed(streaks, key, side, now, looks):
+    """True once the same side has shown up `looks` times in a row, about a second apart.
+
+    The settlement index only updates once a second, so faster looks don't count as new evidence.
+    """
+    old = streaks.get(key)
+    if not old or old[0] != side:
+        streaks[key] = (side, 1, now)
+    elif now - old[2] >= 0.9:
+        streaks[key] = (side, old[1] + 1, now)
+    return streaks[key][1] >= looks
+
+
 def size_order(sig, bankroll, room, available, cfg, rate):
     """Whole contracts, such that cost + fee stays inside every limit."""
     c = sig.price + rate * sig.price * (1 - sig.price)

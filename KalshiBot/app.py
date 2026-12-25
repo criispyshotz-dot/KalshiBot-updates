@@ -17,14 +17,16 @@ from tkinter import filedialog, messagebox, ttk
 
 import bot as core
 import early
+import recorder
 import update
 from exchange import Kalshi
 from feed import IndexFeed, ProxyFeed
 from start import find_key
 from store import GATE_T, GATE_TRADES, Store
+from stream import BookStream
 
 HERE = core.HERE
-VERSION = "5"
+VERSION = "6"
 WIN = sys.platform == "win32"
 FONT = "Segoe UI" if WIN else "Liberation Sans"
 BG, PANEL, LINE, FIELD = "#15181d", "#1e2229", "#313742", "#282d36"
@@ -107,6 +109,8 @@ def import_old(old, new):
         raise ValueError(f"The key file {key.name} is missing from that folder.")
     if (old / "trades.db").exists():
         shutil.copy2(old / "trades.db", new / "trades.db")
+    if (old / "recorder.db").exists():
+        shutil.copy2(old / "recorder.db", new / "recorder.db")
     if (old / "config.toml").exists():
         shutil.copy2(old / "config.toml", new / "config.toml")
     if key.resolve() != (new / key.name).resolve():
@@ -129,7 +133,7 @@ class Worker(threading.Thread):
 
     def __init__(self, mode, q, seed=None):
         super().__init__(daemon=True)
-        self.mode, self.q, self.bot, self.feed, self.balance = mode, q, None, None, None
+        self.mode, self.q, self.bot, self.feed, self.balance, self.stream = mode, q, None, None, None, None
         self.halt, self.seed = threading.Event(), seed or {}
 
     def stop(self):
@@ -154,12 +158,14 @@ class Worker(threading.Thread):
                 for t, p in self.seed.get(s, []):
                     self.feed.add(s, t, p)
             self.feed.start()
-            b = core.Bot(self.mode, cfg, api, self.feed, Store(HERE / cfg["database"]))
+            self.stream = BookStream(signer).start() if signer else None
+            b = core.Bot(self.mode, cfg, api, self.feed, Store(HERE / cfg["database"]), stream=self.stream)
             b.stop = self.halt
             b.setup()
             if signer:
                 threading.Thread(target=self.watch_balance, args=(api.signer,), daemon=True).start()
             self.bot = b
+            recorder.Recorder(b, HERE / "recorder.db", self.halt).start()
             logging.getLogger("bot").info("Started trading %s.",
                                           "REAL money" if self.mode == "live" else "practice money")
             b.run()
@@ -169,8 +175,10 @@ class Worker(threading.Thread):
             logging.getLogger("bot").exception("stopped by an error")
             error = f"{type(e).__name__}: {e}"
         finally:
-            if self.feed:
-                self.feed.stopped.set()
+            self.halt.set()   # also ends the recorder and the balance check
+            for f in (self.feed, self.stream):
+                if f:
+                    f.stopped.set()
             if lock:
                 lock.close()
             self.q.put(("stopped", error))
@@ -286,6 +294,8 @@ class App(tk.Tk):
             b.config(bg=FIELD if n == name else PANEL, fg=TEXT if n == name else MUTED)
         if name in ("Trades", "Results"):
             self.refresh_history()
+        if name == "Account":
+            self.show_recorded()
 
     def dashboard(self, p):
         top = tk.Frame(p, bg=BG)
@@ -510,6 +520,17 @@ class App(tk.Tk):
         self.button(row, "Check for updates", lambda: self.check_updates(True)).pack(side="left")
         self.upd_msg = self.label(row, f"You have version {VERSION}.", 10, MUTED, wraplength=self.px(540))
         self.upd_msg.pack(side="left", padx=self.px(12))
+        d = self.panel(p)
+        d.pack(fill="x", pady=(0, self.px(14)))
+        self.label(d, "Recorded data", 13, bold=True).pack(anchor="w")
+        self.rec_msg = self.label(d, "", 10, MUTED, wraplength=self.px(780))
+        self.rec_msg.pack(anchor="w", pady=(self.px(2), 0))
+        row = tk.Frame(d, bg=PANEL)
+        row.pack(anchor="w", pady=(self.px(8), 0))
+        self.export_btn = self.button(row, "Save a copy", self.export_data)
+        self.export_btn.pack(side="left")
+        self.exp_msg = self.label(row, "", 10, MUTED, wraplength=self.px(540))
+        self.exp_msg.pack(side="left", padx=self.px(12))
         if WIN:
             d = self.panel(p)
             d.pack(fill="x")
@@ -653,6 +674,32 @@ class App(tk.Tk):
 
     def unsaved(self, *_):
         self.saved.config(text="Not saved yet. Click Save settings to keep your changes.", fg=AMBER)
+
+    # ----- recorded data -----
+    def show_recorded(self):
+        try:
+            n, hours = recorder.summary(HERE / "recorder.db")
+        except Exception:
+            n, hours = 0, 0
+        about = "Prices and exchange buying and selling, saved while the bot runs. Doesn't include your key. "
+        self.rec_msg.config(text=about + (f"So far: {hours:,.0f} hours." if hours >= 1 else
+                                          "So far: less than an hour." if n else "Nothing recorded yet."))
+
+    def export_data(self):
+        f = filedialog.asksaveasfilename(title="Save a copy of the recorded data", parent=self, defaultextension=".zip",
+                                         initialfile="KalshiBot-data.zip", filetypes=[("Zip file", "*.zip")])
+        if not f:
+            return
+        self.export_btn.config(state="disabled")
+        self.exp_msg.config(text="Saving...", fg=MUTED)
+
+        def work():
+            try:
+                recorder.export(HERE, HERE / self.cfg["database"], Path(f))
+                self.q.put(("exported", True, f"Saved {Path(f).name} ({Path(f).stat().st_size / 1e6:.1f} MB)."))
+            except Exception as e:
+                self.q.put(("exported", False, f"Couldn't save: {str(e)[:120]}"))
+        threading.Thread(target=work, daemon=True).start()
 
     # ----- updates -----
     def check_updates(self, asked=False):
@@ -807,6 +854,9 @@ class App(tk.Tk):
                 elif kind == "key":
                     self.test_btn.config(state="normal")
                     self.key_msg.config(text=a[1], fg=GREEN if a[0] else AMBER)
+                elif kind == "exported":
+                    self.export_btn.config(state="normal")
+                    self.exp_msg.config(text=a[1], fg=GREEN if a[0] else AMBER)
                 elif kind == "update":
                     self.show_update(*a)
                 elif kind == "installed":

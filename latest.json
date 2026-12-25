@@ -1,8 +1,9 @@
 {
-  "version": 5,
-  "sha256": "7ccac7c4dc23e9c8bc58370ec09cfab7f85c78d6f12f374092b88156d0755b8b",
+  "version": 6,
+  "sha256": "b3cdbbe590553bd3185fef4c0218a2129f17fc7d515c153ed73cd44d2545c370",
   "notes": [
-    "Checks the balance Kalshi uses for crypto, and warns you if it's empty",
-    "Clearer message when Kalshi turns down an order"
+    "Live price stream from Kalshi, with the old check as backup",
+    "Records prices and Coinbase/Kraken buying and selling for testing ideas later",
+    "Save a copy of the recorded data from the Account page"
   ]
 }
