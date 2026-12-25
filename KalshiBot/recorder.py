@@ -7,6 +7,8 @@ import threading
 import time
 import zipfile
 
+import model
+from store import LOOKS
 from stream import CoinbaseTape, KrakenTape
 
 EVERY, KEEP_DAYS = 5, 45
@@ -68,6 +70,27 @@ class Recorder(threading.Thread):
                 db.close()
 
 
+def backfill(path, store, cfg):
+    """Fills the Skipped page once from prices recorded before that page existed."""
+    if not path.exists() or store.run("SELECT 1 FROM looks LIMIT 1").fetchone():
+        return 0
+    db, n = open_db(path), 0
+    try:
+        for left in LOOKS:
+            rows = db.execute("SELECT ticker, close, up, down, model, MIN(ABS(close-ts-?)) FROM seen WHERE up IS NOT NULL "
+                              "AND down IS NOT NULL AND ABS(close-ts-?)<=10 GROUP BY ticker", (left, left)).fetchall()
+            for ticker, close, up, down, p, _ in rows:
+                why = "building price history"
+                if p is not None:
+                    sig, why = model.find_signal(p, model.Book(1 - down, 1, up, 1), cfg, cfg["fee_rate"])
+                    why = "wanted to buy" if sig else why
+                store.look(ticker, left, close, up, down, p, why)
+                n += 1
+    finally:
+        db.close()
+    return n
+
+
 def summary(path):
     """(rows, hours covered)"""
     if not path.exists():
@@ -84,7 +107,7 @@ def export(folder, trades_db, out):
     """One zip with the recording and results. No key, no account details."""
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path, tables in ((folder / "recorder.db", ("seen",)),
-                             (trades_db, ("trades", "forecasts"))):
+                             (trades_db, ("trades", "forecasts", "looks"))):
             if not path.exists():
                 continue
             db = sqlite3.connect(path, timeout=10)

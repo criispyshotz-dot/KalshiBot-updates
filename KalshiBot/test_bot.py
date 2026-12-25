@@ -497,7 +497,7 @@ def test_recorder_and_export(tmp_path):
     shutil.copy(B.HERE / "config.toml", tmp_path); (tmp_path / ".env").write_text("KALSHI_KEY_ID=secret")
     s.store.db.close(); R.export(tmp_path, next(tmp_path.glob("paper*.db")), tmp_path / "o.zip")
     z = zipfile.ZipFile(tmp_path / "o.zip")
-    assert set(z.namelist()) == {"seen.csv", "trades.csv", "forecasts.csv", "config.toml"}
+    assert set(z.namelist()) == {"seen.csv", "trades.csv", "forecasts.csv", "looks.csv", "config.toml"}
     assert z.read("seen.csv").decode().splitlines()[0] == ",".join(R.COLS)
 
 
@@ -749,3 +749,45 @@ def test_real_money_does_one_or_the_other(tmp_path):
     d = Desk(); s.offer, s.cancel, s.find_order = d.offer, d.cancel, d.find_order
     s.go(12); assert not s.orders and d.sent                                  # offers only, never the listed price
     assert all(o["status"] != "resting" for o in list(d.book.values())[:-1])  # never two at once
+
+
+# ---------- 7.1: skipped windows ----------
+def test_skipped_windows_are_noted_and_settled(tmp_path):
+    s = Sim(tmp_path, lag=0); s.go(8)
+    rows = s.store.skipped(); traded = {r["ticker"] for r in s.store.recent("paper")}
+    assert rows and not traded & {r["ticker"] for r in rows}
+    done = [r for r in rows if r["result"] is not None]; assert len(done) >= 3
+    for r in done:
+        assert r[300]["why"] and 0 < r[300]["up"] < 1 and s.now > r["close"]
+        assert (r["result"] == 1) == (s.avg(int(r["ticker"][1:]) + 900) >= s.avg(int(r["ticker"][1:])))
+    assert [r["close"] for r in rows] == sorted((r["close"] for r in rows), reverse=True)
+
+
+def test_favorite_math_and_reasons():
+    A = app_module()
+    assert A.App.favorite({"up": .04, "down": .96}, 0.0) == (.96, True, pytest.approx(.04 - .07 * .96 * .04))
+    p, won, pnl = A.App.favorite({"up": .70, "down": .31}, 0.0); assert not won and pnl == pytest.approx(-.70 - .07 * .21)
+    assert A.App.favorite({"up": 1.0, "down": .02}, 1.0) is None
+    me = type("X", (), {"cfg": CFG}); w = lambda why, up=.5, down=.51: A.App.why(me, {"why": why, "up": up, "down": down})
+    assert w("price out of range", .04, .97) == "Favorite over 90¢" and "lose" in w("edge -1.3c") and "little" in w("edge +0.4c")
+
+
+def test_backfill_runs_once_and_settling_is_paced(tmp_path):
+    import recorder as R
+    db = R.open_db(tmp_path / "r.db"); close = 1e9
+    with db:
+        for k in range(30):
+            for left in (302, 297, 121, 60):
+                db.execute(f"INSERT INTO seen VALUES({','.join('?' * len(R.COLS))})", (close + 900 * k - left, "BTC", f"W{k}", close + 900 * k, 1, 1, .95, .06, 1, 1, .97) + (None,) * 6)
+    db.close(); st = Store(tmp_path / "t.db")
+    assert R.backfill(tmp_path / "r.db", st, CFG) == 60 and R.backfill(tmp_path / "r.db", st, CFG) == 0
+    rows = st.skipped(); assert len(rows) == 30 and rows[0][300]["up"] == .95 and rows[0][300]["why"] == "price out of range"
+    asked = []
+    class Api:
+        def market(self, t): asked.append(t); return {"status": "finalized", "result": "yes"}
+    now = [2e9]; b = B.Bot("paper", dict(CFG), Api(), Feed(["KXBTC15M"]), st, lambda: now[0], lambda s: None)
+    b.settle(); assert len(asked) == 8
+    for _ in range(4): now[0] += 11; b.settle()
+    assert len(asked) == 30 and not st.unsettled()
+    i = st.begin("paper", "OPEN", "yes", 1, .5, 0, .6, .1); st.filled(i, 1, .5, 0); st.look("ZZ", 300, 1, .5, .51, None, "x")
+    assert st.unsettled()[0] == "OPEN"

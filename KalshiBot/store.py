@@ -1,11 +1,13 @@
 """Trade log and performance report (SQLite)."""
 import math
+import random
 import sqlite3
 import time
 from datetime import datetime
 
 GATE_TRADES, GATE_T = 200, 2.0
 CHECKPOINTS = (600, 300, 120, 45)
+LOOKS = (300, 120)   # seconds left when the Skipped page takes its snapshots
 
 
 class Store:
@@ -17,7 +19,9 @@ class Store:
         CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY, mode TEXT, ts REAL, ticker TEXT,
           side TEXT, count REAL, price REAL, fee REAL, p_win REAL, edge REAL, status TEXT, pnl REAL);
         CREATE TABLE IF NOT EXISTS forecasts(ticker TEXT, left INTEGER, model REAL, market REAL,
-          official INTEGER, result REAL, PRIMARY KEY(ticker, left));""")
+          official INTEGER, result REAL, PRIMARY KEY(ticker, left));
+        CREATE TABLE IF NOT EXISTS looks(ticker TEXT, left INTEGER, close REAL, up REAL, down REAL, model REAL,
+          why TEXT, result REAL, PRIMARY KEY(ticker, left));""")
         have = [c[1] for c in self.db.execute("PRAGMA table_info(trades)")]
         # kind: take = bought at the listed price, wait = a waiting offer that got filled
         for col in ("odds REAL", "kind TEXT DEFAULT 'take'", "cid TEXT"):
@@ -76,12 +80,33 @@ class Store:
                  ticker, left, model, market, int(official))
 
     def unsettled(self):
-        return [r[0] for r in self.run("SELECT ticker FROM trades WHERE status='open' UNION "
-                                       "SELECT ticker FROM forecasts WHERE result IS NULL")]
+        """Open bets first. The rest come in random order, so one odd market can't hold up the others."""
+        first = [r[0] for r in self.run("SELECT DISTINCT ticker FROM trades WHERE status='open'")]
+        rest = [r[0] for r in self.run("SELECT ticker FROM forecasts WHERE result IS NULL UNION "
+                                       "SELECT ticker FROM looks WHERE result IS NULL") if r[0] not in first]
+        random.shuffle(rest)
+        return first + rest
+
+    # ----- windows it passed on -----
+    def look(self, ticker, left, close, up, down, model, why):
+        self.run("INSERT OR IGNORE INTO looks VALUES(?,?,?,?,?,?,?,NULL)", ticker, left, close, up, down, model, why)
+
+    def skipped(self, limit=400):
+        """Windows with no bet, newest first: {ticker, close, result, 300: row, 120: row}."""
+        out = {}
+        for r in self.run("SELECT * FROM looks WHERE ticker NOT IN (SELECT ticker FROM trades WHERE status!='none') "
+                          "ORDER BY close DESC, ticker"):
+            w = out.setdefault(r["ticker"], {"ticker": r["ticker"], "close": r["close"], "result": r["result"]})
+            w[r["left"]] = r
+            if len(out) > limit:
+                out.pop(r["ticker"])
+                break
+        return list(out.values())
 
     def settle(self, ticker, yes_value):
         """yes_value: what one YES contract paid (1 or 0). Returns this market's settled trades."""
         self.run("UPDATE forecasts SET result=? WHERE ticker=?", yes_value, ticker)
+        self.run("UPDATE looks SET result=? WHERE ticker=?", yes_value, ticker)
         rows = self.run("SELECT * FROM trades WHERE ticker=? AND status='open'", ticker).fetchall()
         out = []
         for r in rows:

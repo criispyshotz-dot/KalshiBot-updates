@@ -11,6 +11,8 @@ Trades Kalshi's "price up in next 15 mins?" crypto markets. Starts in paper mode
 
 **Updates:** a green Update button appears when there's a new version. It never installs by itself, and it doesn't touch your key, settings or trades. The version you had is kept in `previous_version`.
 
+**Skipped:** lists windows with no bet, why it passed, and what the favorite would have made or lost.
+
 **Waiting offers:** Practice tests two ways of buying side by side: at the listed price, and by making offers and waiting. Settings has a checkbox to use waiting offers with real money. It's off until you tick it.
 
 ## Manual setup

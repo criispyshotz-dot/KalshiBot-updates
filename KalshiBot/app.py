@@ -25,8 +25,8 @@ from store import GATE_T, GATE_TRADES, Store
 from stream import BookStream, TradeStream
 
 HERE = core.HERE
-VERSION = "7.0"
-BUILD = 9   # goes up by one every release; this is what the updater compares
+VERSION = "7.1"
+BUILD = 10   # goes up by one every release; this is what the updater compares
 WIN = sys.platform == "win32"
 FONT = "Segoe UI" if WIN else "Liberation Sans"
 BG, PANEL, LINE, FIELD = "#15181d", "#1e2229", "#313742", "#282d36"
@@ -168,6 +168,10 @@ class Worker(threading.Thread):
                          trades=self.trades)
             b.stop = self.halt
             b.setup()
+            try:
+                recorder.backfill(HERE / "recorder.db", b.store, cfg)
+            except Exception:
+                logging.getLogger("bot").exception("couldn't fill in earlier skipped windows")
             if signer:
                 threading.Thread(target=self.watch_balance, args=(api.signer,), daemon=True).start()
             self.bot = b
@@ -277,7 +281,7 @@ class App(tk.Tk):
         self.nav, self.pages = {}, {}
         body = tk.Frame(self, bg=BG)
         body.pack(side="left", fill="both", expand=True)
-        for name, make in (("Dashboard", self.dashboard), ("Trades", self.trades), ("Results", self.results),
+        for name, make in (("Dashboard", self.dashboard), ("Trades", self.trades), ("Skipped", self.skipped), ("Results", self.results),
                            ("Settings", self.settings), ("Account", self.account)):
             b = tk.Button(side, text=name, command=lambda n=name: self.go(n), relief="flat", bd=0, anchor="w",
                           bg=PANEL, fg=MUTED, activebackground=FIELD, activeforeground=TEXT, cursor="hand2",
@@ -300,6 +304,8 @@ class App(tk.Tk):
             b.config(bg=FIELD if n == name else PANEL, fg=TEXT if n == name else MUTED)
         if name in ("Trades", "Results"):
             self.refresh_history()
+        if name == "Skipped":
+            self.show_skipped()
         if name == "Account":
             self.show_recorded()
 
@@ -392,6 +398,103 @@ class App(tk.Tk):
         self.table.tag_configure("win", foreground=GREEN)
         self.table.tag_configure("loss", foreground=RED)
         self.no_trades = self.label(box, "No trades yet. They'll show up here as the bot makes them.", 11, MUTED)
+
+    def skipped(self, p):
+        self.label(p, "Windows it skipped", 16, bold=True).pack(anchor="w", pady=(0, self.px(12)))
+        q = self.panel(p)
+        q.pack(fill="x", pady=(0, self.px(14)))
+        self.label(q, "What if it had bought the favorite anyway?", 13, bold=True).pack(anchor="w")
+        self.skip_msg = self.label(q, "", 10, MUTED, wraplength=self.px(800))
+        self.skip_msg.pack(anchor="w", pady=(self.px(2), self.px(6)))
+        row = tk.Frame(q, bg=PANEL)
+        row.pack(fill="x")
+        self.skip_cells = {}
+        for i, title in enumerate(("", "Windows", "Won", "Needed", "Per contract", "One contract each")):
+            row.columnconfigure(i, weight=1, uniform="s")
+            self.label(row, title, 10, MUTED).grid(row=0, column=i, sticky="w")
+        for r, (k, title) in enumerate(((300, "5 min left"), (120, "2 min left"), ("sure", "2 min left, 90¢+")), 1):
+            self.label(row, title, 11).grid(row=r, column=0, sticky="w")
+            self.skip_cells[k] = [self.label(row, "-", 11, bold=True) for _ in range(5)]
+            for i, l in enumerate(self.skip_cells[k], 1):
+                l.grid(row=r, column=i, sticky="w", pady=self.px(2))
+        box = tk.Frame(p, bg=PANEL)
+        box.pack(fill="both", expand=True)
+        cols = (("when", "Ended", 120), ("coin", "Coin", 45), ("p5", "Up / Down, 5 min", 118), ("odds", "Bot on Up", 74),
+                ("why", "Why it passed", 190), ("p2", "2 min left", 108), ("end", "Result", 58), ("pnl", "Favorite", 90))
+        self.skips = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", selectmode="browse")
+        for c, title, w in cols:
+            right = c == "pnl"
+            self.skips.heading(c, text=title, anchor="e" if right else "w")
+            self.skips.column(c, width=self.px(w), anchor="e" if right else "w")
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.skips.yview)
+        self.skips.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.skips.pack(side="left", fill="both", expand=True)
+        self.skips.tag_configure("win", foreground=GREEN)
+        self.skips.tag_configure("loss", foreground=RED)
+
+    @staticmethod
+    def favorite(look, result):
+        """(price of the favorite, did it win, profit per contract after the fee) at that moment."""
+        up = look["up"] >= look["down"]
+        price = look["up"] if up else look["down"]
+        if not 0 < price < 1:
+            return None
+        won = (result if up else 1 - result) > 0.5
+        return price, won, won - price - 0.07 * price * (1 - price)
+
+    def why(self, look):
+        w = look["why"] or ""
+        m = re.match(r"edge ([+-][\d.]+)c", w)
+        if m:
+            v = float(m.group(1))
+            return f"Would lose on avg. ({v:+.1f}¢)" if v < 0 else f"Too little profit ({v:+.1f}¢)"
+        if w == "price out of range":
+            hi = self.cfg["max_price"]
+            return f"Favorite over {hi * 100:.0f}¢" if max(look["up"], look["down"]) > hi else "Price outside your range"
+        return {"skipped a long shot": "Only liked the long shot", "spread too wide": "Price gap too wide",
+                "model far from market": "Odds too far apart", "building price history": "Still warming up",
+                "wanted to buy": "Liked it, but price moved",
+                "signal, but too small to trade within limits": "Bet too small to place"}.get(
+                    w, w[:1].upper() + w[1:])
+
+    def show_skipped(self):
+        rows = self.store.skipped()
+        sums = {300: [], 120: [], "sure": []}
+        self.skips.delete(*self.skips.get_children())
+        for w in rows:
+            a, b, res = w.get(300), w.get(120), w["result"]
+            tag, pnl, end = (), "", "Waiting"
+            if res is not None:
+                end = "Up" if res > 0.5 else "Down"
+                for k, look in ((300, a), (120, b)):
+                    f = self.favorite(look, res) if look else None
+                    if f:
+                        sums[k].append(f)
+                        if k == 120 and f[0] >= 0.9:
+                            sums["sure"].append(f)
+                f = self.favorite(a or b, res)
+                if f:
+                    tag, pnl = ("win" if f[1] else "loss",), f"{'won' if f[1] else 'lost'} {abs(f[2]) * 100:.1f}¢"
+            c = re.match(r"KX([A-Z]+)15M", w["ticker"])
+            pair = lambda x: f"{x['up'] * 100:.3g}¢ / {x['down'] * 100:.3g}¢" if x else "-"
+            look = a or b
+            self.skips.insert("", "end", tags=tag, values=(
+                datetime.fromtimestamp(w["close"]).strftime("%b %d, %I:%M %p").replace(" 0", " "),
+                c.group(1) if c else w["ticker"], pair(a),
+                f"{look['model']:.0%}" if look["model"] is not None else "-", self.why(look), pair(b), end, pnl))
+        for k, cells in self.skip_cells.items():
+            s, n = sums[k], len(sums[k])
+            each = sum(x[2] for x in s) / n if n else 0
+            vals = ("0", "-", "-", "-", "-") if not n else (
+                str(n), f"{sum(x[1] for x in s) / n:.1%}", f"{sum(x[1] - x[2] for x in s) / n:.1%}",
+                f"{each * 100:+.1f}¢", dollars(each * n, True))
+            for i, (l, v) in enumerate(zip(cells, vals)):
+                l.config(text=v, fg=(GREEN if each > 0 else RED) if n and i >= 3 else TEXT)
+        n = len(sums[120]) or len(sums[300])
+        self.skip_msg.config(text="Every window with no bet, if you'd bought one contract of the pricier side at the listed price, "
+                             "fee included. " + ("Green means skipping cost you money." if n >= 200 else
+                             f"Only {n} finished so far, so it can still swing either way. Give it 200."))
 
     def results(self, p):
         self.results_title = self.label(p, "", 16, bold=True)
@@ -883,6 +986,8 @@ class App(tk.Tk):
                     self.add_log(*a)
                     if re.search(r"BUY|settled", a[1]):
                         self.refresh_history()
+                    if self.page == "Skipped" and "new window" in a[1]:
+                        self.show_skipped()
                 elif kind == "key":
                     self.test_btn.config(state="normal")
                     self.key_msg.config(text=a[1], fg=GREEN if a[0] else AMBER)

@@ -21,7 +21,7 @@ import requests
 import model
 from exchange import Kalshi, OrderRejected, OrderUnknown, Signer
 from feed import IndexFeed, ProxyFeed
-from store import CHECKPOINTS, Store
+from store import CHECKPOINTS, LOOKS, Store
 from waiter import Waiter, value
 
 HERE = Path(__file__).resolve().parent
@@ -214,6 +214,7 @@ class Bot:
         rate = self.rates[series]
         p, why = self.fair(series, m)
         if p is None:
+            self.note(t, m, left, book, None, why)
             self.streak[t] = 0
             self.offers(series, t, book, None, left)
             return self.say(t, why)
@@ -223,6 +224,7 @@ class Bot:
                 self.store.forecast(t, c, p, book.mid, self.feed.official)
         in_time = self.cfg["min_seconds_left"] <= left <= self.cfg["max_seconds_left"]
         sig, why = model.find_signal(p, book, self.cfg, rate)
+        self.note(t, m, left, book, p, "wanted to buy" if sig else why)
         if t in self.done or self.store.traded(self.mode, t, None if self.mode == "live" else "take"):
             self.offers(series, t, book, p, left)
             waiting = t in self.waiter.offers and self.mode == "live"
@@ -244,6 +246,15 @@ class Bot:
             return
         self.streak[t] = 0
         self.enter(series, t, sig, book, rate)
+
+    def note(self, t, m, left, book, p, why):
+        """Remembers prices with 5 and 2 minutes left, for the Skipped page."""
+        for c in LOOKS:
+            if c - 5 <= left <= c:
+                if why == "wanted to buy":
+                    last = self.state.get(self.now_on, {}).get("msg", "")
+                    why = last if last.startswith(("signal, but", "loss limit", "skipping")) else why
+                self.store.look(t, c, m["close"], book.cost("yes"), book.cost("no"), p, why)
 
     def offers(self, *args):
         """Waiting offers must never be able to break the rest of the bot."""
@@ -341,9 +352,7 @@ class Bot:
             return
         self.settle_at = self.clock() + 10
         active = {m["ticker"] for m in self.markets.values() if self.clock() < m["close"]}
-        for t in self.store.unsettled():
-            if t in active:
-                continue
+        for t in [t for t in self.store.unsettled() if t not in active][:8]:   # a few at a time keeps trading quick
             m = self.api.market(t)
             if m["status"] != "finalized":
                 continue

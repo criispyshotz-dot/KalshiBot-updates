@@ -1,11 +1,10 @@
 {
-  "version": 9,
-  "name": "7.0",
-  "sha256": "72e909e5b6c1783923ed73f216ff2a567873b02cb96c3afefee0a9cf4659703e",
+  "version": 10,
+  "name": "7.1",
+  "sha256": "82e352855c298e9f433b2b34cf126fcbe61e6f23b62354d4db16e5fa06ecd71e",
   "notes": [
-    "Waiting offers: makes an offer and waits instead of paying the listed price",
-    "Practice tests both ways side by side, shown on the Results page",
-    "New checkbox in Settings to use waiting offers with real money (off until you tick it)",
-    "Bet size is now called How bold to bet"
+    "New Skipped page: windows it didn't bet on, why it passed, and how they ended",
+    "Shows what buying the favorite anyway would have made or lost",
+    "Fills in windows from prices it already recorded"
   ]
 }
