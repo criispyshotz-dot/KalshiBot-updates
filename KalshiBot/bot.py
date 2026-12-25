@@ -36,6 +36,15 @@ def money(x):
     return f"${x:,.2f}" if x >= 100 else f"${x:,.4f}" if x >= 1 else f"${x:,.6f}"
 
 
+CRYPTO_SHARD = 2
+MOVE_MONEY = "kalshi.com/account/exchange-indexes"
+
+
+def spendable(total, shards, shard):
+    """Cash an order on this shard can use."""
+    return total if shards is None else shards.get(shard, 0.0)
+
+
 def load_config():
     cfg = tomllib.loads((HERE / "config.toml").read_text())
     if not 0 <= cfg["model_weight"] <= 1 or not 0 < cfg["kelly_fraction"] <= 1:
@@ -115,6 +124,7 @@ class Bot:
                 return None
             x = min(live, key=lambda x: ts(x["close_time"]))
             m = self.markets[series] = {"ticker": x["ticker"], "strike": float(x["floor_strike"]),
+                                        "shard": x.get("exchange_index", CRYPTO_SHARD),
                                         "open": ts(x["open_time"]), "close": ts(x["close_time"])}
             log.info("%s  new window, target %s", x["ticker"], money(m["strike"]))
         return m
@@ -204,7 +214,13 @@ class Bot:
         bankroll = self.cfg["bankroll"]
         avail = book.size(sig.side)
         if self.mode == "live":
-            bankroll = min(bankroll, self.api.balance())
+            total, shards = self.api.balances()
+            cash = spendable(total, shards, self.markets[series]["shard"])
+            bankroll, room = min(bankroll, total), min(room, cash)
+            if cash < sig.price + model.taker_fee(1, sig.price, rate):
+                self.done.add(t)
+                return log.warning("%s  found a trade, but only $%.2f is in your crypto balance. "
+                                   "Move money there at %s", t, cash, MOVE_MONEY)
             if self.api.position(t):
                 self.done.add(t)
                 return log.info("%s  you already hold a position here, skipping", t)
@@ -220,6 +236,9 @@ class Bot:
         except OrderRejected as e:
             self.store.filled(tid, 0, sig.price, 0)
             self.done.add(t)
+            if "insufficient" in str(e):
+                return log.error("%s  Kalshi says there isn't enough in your crypto balance. "
+                                 "Move money there at %s", t, MOVE_MONEY)
             return log.error("%s  order rejected: %s", t, e)
         except OrderUnknown as e:
             self.store.unknown(tid)

@@ -1,8 +1,8 @@
 {
-  "version": 4,
-  "sha256": "e99f173b4e82693ebb83ea5cf0e656341faccc67523dc751296931583efa4c77",
+  "version": 5,
+  "sha256": "7ccac7c4dc23e9c8bc58370ec09cfab7f85c78d6f12f374092b88156d0755b8b",
   "notes": [
-    "Update button: new versions install from inside the app",
-    "Early-selling test on the Results page, with pretend money"
+    "Checks the balance Kalshi uses for crypto, and warns you if it's empty",
+    "Clearer message when Kalshi turns down an order"
   ]
 }

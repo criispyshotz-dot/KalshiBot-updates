@@ -80,8 +80,16 @@ class Kalshi:
         return Book(float(yes[-1][0]), float(yes[-1][1]),
                     round(1 - float(no[-1][0]), 4), float(no[-1][1]))
 
+    def balances(self):
+        """(total, {shard: dollars}). Kalshi keeps cash per exchange shard, and an API order can
+        only spend what is on its own market's shard."""
+        d = self.get("/portfolio/balance", auth=True)
+        rows = d.get("balance_breakdown")
+        return d["balance"] / 100, (None if rows is None else
+                                    {int(r["exchange_index"]): float(r["balance"]) for r in rows})
+
     def balance(self):
-        return self.get("/portfolio/balance", auth=True)["balance"] / 100
+        return self.balances()[0]
 
     def position(self, ticker):
         """Contracts held: positive = YES, negative = NO."""

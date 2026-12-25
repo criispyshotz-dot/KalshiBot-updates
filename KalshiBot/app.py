@@ -24,7 +24,7 @@ from start import find_key
 from store import GATE_T, GATE_TRADES, Store
 
 HERE = core.HERE
-VERSION = "4"
+VERSION = "5"
 WIN = sys.platform == "win32"
 FONT = "Segoe UI" if WIN else "Liberation Sans"
 BG, PANEL, LINE, FIELD = "#15181d", "#1e2229", "#313742", "#282d36"
@@ -179,7 +179,8 @@ class Worker(threading.Thread):
         api = Kalshi(signer)  # own connection, so it never shares one with the trading thread
         while not self.halt.is_set():
             try:
-                self.balance = api.balance()
+                total, shards = api.balances()
+                self.balance = total, core.spendable(total, shards, core.CRYPTO_SHARD)
             except Exception:
                 pass
             self.halt.wait(30)
@@ -311,7 +312,10 @@ class App(tk.Tk):
             c = self.panel(cards)
             c.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else self.px(12), 0))
             cards.columnconfigure(i, weight=1, uniform="c")
-            self.label(c, title, 10, MUTED).pack(anchor="w")
+            t = self.label(c, title, 10, MUTED)
+            t.pack(anchor="w")
+            if k == "balance":
+                self.balance_title = t
             self.cards[k] = self.label(c, "-", 18, bold=True)
             self.cards[k].pack(anchor="w")
 
@@ -845,7 +849,10 @@ class App(tk.Tk):
     def repaint(self):
         w = self.worker
         if w and w.balance is not None:
-            self.cards["balance"].config(text=dollars(w.balance))
+            total, crypto = w.balance
+            self.cards["balance"].config(text=dollars(total))
+            self.balance_title.config(text=f"Balance ({dollars(crypto)} in crypto)",
+                                      fg=AMBER if crypto < 1 else MUTED)
         b = w.bot if w else None
         if not b:
             self.now_title.config(text="This window")
@@ -864,17 +871,20 @@ class App(tk.Tk):
                 c.destroy()
             self.coin_btns = {}
             for s in series if len(series) > 1 else []:
-                w = self.coin_btns[s] = self.button(self.coin_bar, s[2:-3], lambda s=s: setattr(self, "coin", s))
-                w.config(padx=self.px(10), pady=self.px(5))
-                w.pack(side="left", padx=self.px(3))
-        for s, w in self.coin_btns.items():
+                cb = self.coin_btns[s] = self.button(self.coin_bar, s[2:-3], lambda s=s: setattr(self, "coin", s))
+                cb.config(padx=self.px(10), pady=self.px(5))
+                cb.pack(side="left", padx=self.px(3))
+        for s, cb in self.coin_btns.items():
             up = b.state.get(s, {}).get("up")
-            w.config(text=s[2:-3] + (f"  {up * 100:.3g}¢" if up is not None else ""),
+            cb.config(text=s[2:-3] + (f"  {up * 100:.3g}¢" if up is not None else ""),
                      bg=TEXT if s == self.coin else FIELD, fg=BG if s == self.coin else TEXT)
         st, ticks = b.state.get(self.coin, {}), b.feed.ticks(self.coin)
         m, coin = st.get("window"), self.coin[2:-3]
         self.now_title.config(text=f"{COINS.get(coin, coin)}, this window")
-        self.now_msg.config(text=self.plain(st, ticks, b), fg=MUTED)
+        broke = w.mode == "live" and w.balance is not None and w.balance[1] < 1
+        self.now_msg.config(text=f"Can't trade yet: your crypto balance is {dollars(w.balance[1])}. Move money to "
+                            f"Exchange 2 at {core.MOVE_MONEY}" if broke else self.plain(st, ticks, b),
+                            fg=AMBER if broke else MUTED)
         price = ticks[-1][1] if ticks else None
         fmt = core.money
         self.nums["price"].config(text=fmt(price) if price else "-",

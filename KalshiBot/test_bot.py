@@ -195,7 +195,8 @@ class Sim:
         o = int(t[1:])
         if self.now < o + 905: return {"status": "closed", "result": ""}
         return {"status": "finalized", "result": "yes" if self.avg(o + 900) >= self.avg(o) else "no"}
-    def balance(self): return 200.0
+    cash = {0: 0.0, 2: 200.0}
+    def balances(self): return 200.0, self.cash
     def position(self, t): return self.pos
     def buy(self, t, side, n, price):
         self.orders.append((t, side, n, price))
@@ -429,3 +430,13 @@ def test_update_check(server, monkeypatch):
     monkeypatch.setattr(U, "BASE", server["base"])
     server["reply"] = {"version": 5, "sha256": "a" * 64, "notes": []}
     assert U.check("4")["version"] == 5 and U.check("5") is None and U.check(10) is None
+
+
+def test_money_on_the_wrong_shard(tmp_path, server):
+    s = Sim(tmp_path, mode="live", lag=25); s.cash = {0: 200.0, 2: 0.0}; s.go(5)
+    assert not s.orders and not s.store.run("SELECT * FROM trades").fetchall()
+    s.cash = {0: 180.0, 2: .80}; s.go(12)
+    assert s.orders and all(n * p + M.taker_fee(n, p, .07) <= .80 + 1e-9 for _, _, n, p in s.orders)
+    server["reply"] = {"balance": 5893, "balance_breakdown": [{"exchange_index": 0, "balance": "58.9300"}]}
+    api = Kalshi(Signer("id", pem(ed25519.Ed25519PrivateKey.generate())), server["base"])
+    assert B.spendable(*api.balances(), 2) == 0 and api.balance() == 58.93
