@@ -26,8 +26,8 @@ from store import GATE_T, GATE_TRADES, Store
 from stream import BookStream
 
 HERE = core.HERE
-VERSION = "6.1"
-BUILD = 7   # goes up by one every release; this is what the updater compares
+VERSION = "6.2"
+BUILD = 8   # goes up by one every release; this is what the updater compares
 WIN = sys.platform == "win32"
 FONT = "Segoe UI" if WIN else "Liberation Sans"
 BG, PANEL, LINE, FIELD = "#15181d", "#1e2229", "#313742", "#282d36"

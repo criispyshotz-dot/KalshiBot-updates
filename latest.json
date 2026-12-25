@@ -1,11 +1,10 @@
 {
-  "version": 7,
-  "name": "6.1",
-  "sha256": "a71d3bab88820f6672ba8bdbfdd6156498b961e8b08fcc17a12010d10a510b84",
+  "version": 8,
+  "name": "6.2",
+  "sha256": "9d480b223e5201a77ff7516e7e051c479bbc46cf7aafbcd77a9ccb6d87ee1585",
   "notes": [
-    "Trades page shows the bot's odds when it bought",
-    "New setting: only bet on the side the bot thinks is more likely (off until you turn it on)",
-    "Activity colors: purchases blue, wins green, losses red",
-    "Version numbers now use decimals"
+    "Fixed: the bot thought coins were jumpier than they are, so it kept buying long shots",
+    "It adjusts faster when the market calms down or speeds up",
+    "Expect far fewer bets. This does not prove the bot can beat Kalshi's prices"
   ]
 }

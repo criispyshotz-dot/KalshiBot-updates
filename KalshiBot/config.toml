@@ -23,7 +23,8 @@ max_seconds_left = 840
 confirmations = 2           # the signal must hold for this many checks in a row
 
 # ---- Model ----
-vol_multiplier = 1.10       # widens the model's uncertainty (real moves have fat tails)
+vol_adjust = 1.0            # above 1 = coins treated as jumpier than measured, which favors long shots
+vol_half_life = 120         # seconds; how fast older price moves stop counting
 vol_window_seconds = 1800
 min_history_seconds = 600   # price history needed before the first trade
 

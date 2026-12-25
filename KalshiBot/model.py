@@ -17,8 +17,12 @@ def window_avg(ticks, start, end, min_cover=0.8):
     return sum(vals) / len(vals)
 
 
-def volatility(ticks, now, lookback, step=10, floor=2.5e-5):
-    """Realized volatility per square-root second, from returns `step` seconds apart."""
+def volatility(ticks, now, lookback, half_life=120, step=10, floor=1.5e-5):
+    """Realized volatility per square-root second, from returns `step` seconds apart.
+
+    Recent moves count more (half as much for every `half_life` seconds of age). Weighing the whole
+    window equally kept old jumps in for half an hour, which made comebacks look too likely.
+    """
     pts, next_t = [], None
     for t, p in ticks:
         if t < now - lookback:
@@ -26,11 +30,11 @@ def volatility(ticks, now, lookback, step=10, floor=2.5e-5):
         if next_t is None or t >= next_t:
             pts.append((t, p))
             next_t = t + step
-    sq = [math.log(b[1] / a[1]) ** 2 / (b[0] - a[0])
+    sq = [(math.log(b[1] / a[1]) ** 2 / (b[0] - a[0]), 0.5 ** ((now - b[0]) / half_life))
           for a, b in zip(pts, pts[1:]) if b[0] - a[0] <= 3 * step]
     if len(sq) < 20:
         return None
-    return max(math.sqrt(sum(sq) / len(sq)), floor)
+    return max(math.sqrt(sum(v * w for v, w in sq) / sum(w for _, w in sq)), floor)
 
 
 def prob_yes(ticks, strike, now, close, sigma, shift=0.0, extra_sd=0.0):

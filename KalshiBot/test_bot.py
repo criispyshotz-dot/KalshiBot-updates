@@ -597,3 +597,20 @@ def test_decimal_version_names():
     import update as U
     assert U.name({"version": 7, "name": "6.1"}) == "6.1" and U.name({"version": 7}) == "7"
     assert U.name({"version": 7, "name": "<evil>"}) == "7"
+
+
+def test_jumpiness_follows_the_market_down():
+    """An early burst must not keep long shots looking cheap after things calm down."""
+    rng, x, ticks = random.Random(8), 1e5, []
+    for t in range(1800):
+        x *= math.exp((1.2e-4 if t < 900 else 4e-5) * rng.gauss(0, 1)); ticks.append((t, x))
+    old = M.volatility(ticks, 1800, 1800, half_life=1e9)
+    new = M.volatility(ticks, 1800, 1800)
+    assert old > 7.5e-5 and new == pytest.approx(4e-5, rel=.35) and new < old * .7
+
+
+def test_old_config_multiplier_is_ignored(tmp_path):
+    a, b = Sim(tmp_path, seed=3), Sim(tmp_path, seed=3, mode="live")
+    b.bot.cfg = dict(b.bot.cfg, vol_multiplier=5.0)
+    for s in (a, b): s.sleep(300)
+    assert a.bot.fair("KXBTC15M", a.bot.current("KXBTC15M")) == b.bot.fair("KXBTC15M", b.bot.current("KXBTC15M"))

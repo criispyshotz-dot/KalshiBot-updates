@@ -180,7 +180,7 @@ class Bot:
             return None, "price feed stale, or this computer's clock is wrong"
         if now - ticks[0][0] < self.cfg["min_history_seconds"]:
             return None, "building price history"
-        sigma = model.volatility(ticks, now, self.cfg["vol_window_seconds"])
+        sigma = model.volatility(ticks, now, self.cfg["vol_window_seconds"], self.cfg.get("vol_half_life", 120))
         if not sigma:
             return None, "building price history"
         # The target is the index average for the minute before the open, so our own average
@@ -195,7 +195,7 @@ class Bot:
                 return None, "waiting for the next full window"
             shift, extra = m["strike"] - ours, 1e-4 * m["strike"]
         p = model.prob_yes(ticks, m["strike"], now, m["close"],
-                           sigma * self.cfg["vol_multiplier"], shift, extra)
+                           sigma * self.cfg.get("vol_adjust", 1.0), shift, extra)
         return (p, "ok") if p is not None else (None, "gaps in the final minute")
 
     def step(self, series):
