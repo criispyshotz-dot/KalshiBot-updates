@@ -20,15 +20,20 @@ class Store:
           official INTEGER, result REAL, PRIMARY KEY(ticker, left));
         CREATE TABLE IF NOT EXISTS early_test(id INTEGER PRIMARY KEY, ts REAL, ticker TEXT UNIQUE, side TEXT,
           count REAL, price REAL, fee REAL, quick REAL, cut REAL, hold REAL, valid INTEGER DEFAULT 1);""")
+        if "odds" not in [c[1] for c in self.db.execute("PRAGMA table_info(trades)")]:
+            try:
+                self.run("ALTER TABLE trades ADD COLUMN odds REAL")
+            except sqlite3.OperationalError:
+                pass  # another connection added it a moment ago
 
     def run(self, sql, *args):
         with self.db:
             return self.db.execute(sql, args)
 
-    def begin(self, mode, ticker, side, count, price, fee, p_win, edge):
-        return self.run("INSERT INTO trades(mode,ts,ticker,side,count,price,fee,p_win,edge,status) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,'pending')",
-                        mode, time.time(), ticker, side, count, price, fee, p_win, edge).lastrowid
+    def begin(self, mode, ticker, side, count, price, fee, p_win, edge, odds=None):
+        return self.run("INSERT INTO trades(mode,ts,ticker,side,count,price,fee,p_win,edge,odds,status) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,'pending')",
+                        mode, time.time(), ticker, side, count, price, fee, p_win, edge, odds).lastrowid
 
     def filled(self, tid, count, price, fee):
         self.run("UPDATE trades SET count=?,price=?,fee=?,status=? WHERE id=?",

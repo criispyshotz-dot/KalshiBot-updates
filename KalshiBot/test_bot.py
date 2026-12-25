@@ -557,3 +557,43 @@ def test_recorder_and_export(tmp_path):
     z = zipfile.ZipFile(tmp_path / "o.zip")
     assert set(z.namelist()) == {"seen.csv", "trades.csv", "forecasts.csv", "early_test.csv", "config.toml"}
     assert z.read("seen.csv").decode().splitlines()[0] == ",".join(R.COLS)
+
+
+# ---------- 6.1 ----------
+def test_favorites_only():
+    b = M.Book(.75, 100, .76, 100)                      # the real XRP case: Down at 25c, bot's odds of Up 65%
+    s, _ = M.find_signal(.65, b, CFG, .07)
+    assert s.side == "no" and s.price == pytest.approx(.25) and s.odds == pytest.approx(.35)
+    fav = dict(CFG, favorites_only=True)
+    assert M.find_signal(.65, b, fav, .07) == (None, "skipped a long shot")
+    assert M.find_signal(.90, b, fav, .07)[0].side == "yes"
+    assert M.find_signal(.40, M.Book(.49, 9, .50, 9), fav, .07)[0].side == "no"
+    rng = random.Random(5)
+    for _ in range(3000):
+        m, bid = rng.random(), rng.randint(5, 93) / 100
+        s, _ = M.find_signal(m, M.Book(bid, 9, round(bid + .01, 2), 9), fav, .07)
+        assert not s or s.odds > .5
+
+
+def test_old_database_and_settings_upgrade(tmp_path):
+    import shutil, sqlite3, tomllib
+    A = app_module()
+    db = sqlite3.connect(tmp_path / "t.db")
+    db.execute("CREATE TABLE trades(id INTEGER PRIMARY KEY, mode TEXT, ts REAL, ticker TEXT, side TEXT, count REAL, "
+               "price REAL, fee REAL, p_win REAL, edge REAL, status TEXT, pnl REAL)")
+    db.execute("INSERT INTO trades VALUES(1,'live',1,'A','no',1,.25,.02,.31,.05,'open',NULL)"); db.commit(); db.close()
+    for _ in range(2): st = Store(tmp_path / "t.db")
+    assert st.recent("live")[0]["odds"] is None
+    st.begin("live", "B", "no", 1, .25, .02, .31, .05, .35)
+    assert st.recent("live")[0]["odds"] == .35 and len(st.recent("live")) == 2
+    f = tmp_path / "config.toml"; shutil.copy(B.HERE / "config.toml", f)
+    f.write_text("\n".join(l for l in f.read_text().splitlines() if not l.startswith("favorites_only")))
+    raw = {x[0]: A.shown(CFG, x) for x in A.MONEY + A.TRADING}
+    A.save_config(f, A.parse_settings(raw, ["BTC"], True)); assert tomllib.loads(f.read_text())["favorites_only"] is True
+    A.save_config(f, A.parse_settings(raw, ["BTC"], False)); assert tomllib.loads(f.read_text())["favorites_only"] is False
+
+
+def test_decimal_version_names():
+    import update as U
+    assert U.name({"version": 7, "name": "6.1"}) == "6.1" and U.name({"version": 7}) == "7"
+    assert U.name({"version": 7, "name": "<evil>"}) == "7"

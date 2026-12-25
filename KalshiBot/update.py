@@ -22,6 +22,12 @@ def fetch(url):
     return r.content
 
 
+def name(info):
+    """What people see, like 6.1. The whole number in "version" only decides what is newer."""
+    n = str(info.get("name", info["version"]))
+    return n if re.fullmatch(r"\d+(\.\d+){0,2}", n) else str(info["version"])
+
+
 def check(current):
     """Details of a newer version, or None."""
     r = requests.get(f"{BASE}/latest.json", timeout=20)

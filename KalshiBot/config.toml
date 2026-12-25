@@ -17,6 +17,7 @@ max_disagreement = 0.25     # model and market further apart than this = assume 
 min_price = 0.10            # skip long shots
 max_price = 0.90            # skip near-certainties (one loss wipes out many wins)
 max_spread = 0.03
+favorites_only = false      # true = only bet on the side the bot itself thinks is more likely
 min_seconds_left = 20
 max_seconds_left = 840
 confirmations = 2           # the signal must hold for this many checks in a row

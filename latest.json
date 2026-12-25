@@ -1,9 +1,11 @@
 {
-  "version": 6,
-  "sha256": "b3cdbbe590553bd3185fef4c0218a2129f17fc7d515c153ed73cd44d2545c370",
+  "version": 7,
+  "name": "6.1",
+  "sha256": "a71d3bab88820f6672ba8bdbfdd6156498b961e8b08fcc17a12010d10a510b84",
   "notes": [
-    "Live price stream from Kalshi, with the old check as backup",
-    "Records prices and Coinbase/Kraken buying and selling for testing ideas later",
-    "Save a copy of the recorded data from the Account page"
+    "Trades page shows the bot's odds when it bought",
+    "New setting: only bet on the side the bot thinks is more likely (off until you turn it on)",
+    "Activity colors: purchases blue, wins green, losses red",
+    "Version numbers now use decimals"
   ]
 }

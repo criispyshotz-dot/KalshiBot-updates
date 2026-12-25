@@ -92,6 +92,7 @@ class Signal:
     price: float   # cost of one contract of that side
     p_win: float
     edge: float    # expected profit per contract after fees
+    odds: float = None   # the bot's own chance for this side, before blending in the market
 
 
 def find_signal(p_model, book, cfg, rate):
@@ -101,14 +102,19 @@ def find_signal(p_model, book, cfg, rate):
     if abs(p_model - book.mid) > cfg["max_disagreement"]:
         return None, "model far from market"
     p = cfg["model_weight"] * p_model + (1 - cfg["model_weight"]) * book.mid
-    best = None
-    for side, pw in (("yes", p), ("no", 1 - p)):
+    best, skipped = None, False
+    for side, pw, own in (("yes", p, p_model), ("no", 1 - p, 1 - p_model)):
         c = book.cost(side)
+        if cfg.get("favorites_only") and own <= 0.5:
+            skipped = skipped or pw - c - rate * c * (1 - c) >= cfg["min_edge"]
+            continue
         if not cfg["min_price"] <= c <= cfg["max_price"]:
             continue
         edge = pw - c - rate * c * (1 - c)
         if best is None or edge > best.edge:
-            best = Signal(side, c, pw, edge)
+            best = Signal(side, c, pw, edge, own)
+    if skipped and (best is None or best.edge < cfg["min_edge"]):
+        return None, "skipped a long shot"
     if best is None:
         return None, "price out of range"
     if best.edge < cfg["min_edge"]:

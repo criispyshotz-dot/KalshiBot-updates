@@ -269,7 +269,7 @@ class Bot:
         if n < 1:
             return self.say(t, "signal, but too small to trade within limits")
         fee = model.taker_fee(n, sig.price, rate)
-        tid = self.store.begin(self.mode, t, sig.side, n, sig.price, fee, sig.p_win, sig.edge)
+        tid = self.store.begin(self.mode, t, sig.side, n, sig.price, fee, sig.p_win, sig.edge, sig.odds)
         try:
             got, price, paid = (self.buy_live if self.mode == "live" else self.buy_paper)(t, sig, n)
         except OrderRejected as e:
@@ -291,8 +291,8 @@ class Bot:
             paid = model.taker_fee(got, price, rate)
         self.store.filled(tid, got, price, paid if got else 0)
         if got:
-            log.info("%s  %s BUY %s x%g at $%.3f, fee $%.2f, edge %.1fc", t, self.mode.upper(),
-                     sig.side.upper(), got, price, paid, sig.edge * 100)
+            log.info("%s  %s BUY %s x%g at $%.3f, fee $%.2f. Bot's odds of winning: %.0f%%", t, self.mode.upper(),
+                     sig.side.upper(), got, price, paid, sig.odds * 100)
         else:
             log.info("%s  price moved before the order filled", t)
 
@@ -338,8 +338,8 @@ class Bot:
                 self.say(t, "settled in an unusual way, check Kalshi")
                 continue
             for mode, side, n, pnl in self.store.settle(t, value):
-                log.info("%s  %s %s x%g settled: %s $%+.2f", t, mode.upper(), side.upper(), n,
-                         "WON" if pnl > 0 else "LOST", pnl)
+                log.info("%s  %s %s x%g settled: %s %s$%.2f", t, mode.upper(), side.upper(), n,
+                         "WON" if pnl > 0 else "LOST", "+" if pnl > 0 else "-", abs(pnl))
 
     def run(self):
         while not self.stop.is_set():

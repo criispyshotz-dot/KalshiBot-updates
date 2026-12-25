@@ -26,12 +26,13 @@ from store import GATE_T, GATE_TRADES, Store
 from stream import BookStream
 
 HERE = core.HERE
-VERSION = "6"
+VERSION = "6.1"
+BUILD = 7   # goes up by one every release; this is what the updater compares
 WIN = sys.platform == "win32"
 FONT = "Segoe UI" if WIN else "Liberation Sans"
 BG, PANEL, LINE, FIELD = "#15181d", "#1e2229", "#313742", "#282d36"
 TEXT, MUTED = "#eceef1", "#a3abb8"
-GREEN, RED, AMBER = "#4cc38a", "#f07167", "#f2b84b"
+GREEN, RED, AMBER, BLUE = "#4cc38a", "#f07167", "#f2b84b", "#6cb6ff"
 COINS = {"BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP", "DOGE": "Dogecoin"}
 
 # key, label, help, unit, scale (shown value = saved value x scale), lowest, highest
@@ -59,7 +60,7 @@ def shown(cfg, field):
     return f"{cfg[field[0]] * field[4]:g}"
 
 
-def parse_settings(raw, coins):
+def parse_settings(raw, coins, favorites=False):
     """Turns what was typed into config values. Raises ValueError with a readable reason."""
     out = {}
     for key, label, _, unit, scale, lo, hi in MONEY + TRADING:
@@ -76,6 +77,7 @@ def parse_settings(raw, coins):
     if not coins:
         raise ValueError("Pick at least one coin.")
     out["series"] = [f"KX{c}15M" for c in coins]
+    out["favorites_only"] = bool(favorites)
     return out
 
 
@@ -83,7 +85,8 @@ def save_config(path, values):
     """Changes values in config.toml and keeps its comments."""
     text = path.read_text(encoding="utf-8")
     for k, v in values.items():
-        new = "[" + ", ".join(f'"{x}"' for x in v) + "]" if isinstance(v, list) else str(v)
+        new = "[" + ", ".join(f'"{x}"' for x in v) + "]" if isinstance(v, list) else \
+            str(v).lower() if isinstance(v, bool) else str(v)
         text, n = re.subn(rf"(?m)^{k}\s*=\s*(\[[^\]]*\]|[^\s#]+)", lambda m: f"{k} = {new}", text)
         if n == 0:
             text += f"\n{k} = {new}\n"
@@ -360,7 +363,8 @@ class App(tk.Tk):
         self.logtext = tk.Text(logbox, height=7, bg=PANEL, fg=MUTED, relief="flat", bd=0, wrap="word",
                                font=(FONT, 10), highlightthickness=0, state="disabled", padx=0)
         self.logtext.pack(fill="x")
-        self.logtext.tag_config("trade", foreground=TEXT)
+        for tag, color in (("buy", BLUE), ("won", GREEN), ("lost", RED)):
+            self.logtext.tag_config(tag, foreground=color, font=(FONT, 10, "bold"))
         self.logtext.tag_config("bad", foreground=AMBER)
         self.coin, self.coin_btns = None, {}
         self.set_mode("paper")
@@ -370,12 +374,12 @@ class App(tk.Tk):
         self.trades_title.pack(anchor="w", pady=(0, self.px(12)))
         box = tk.Frame(p, bg=PANEL)
         box.pack(fill="both", expand=True)
-        cols = (("when", "Time", 130), ("coin", "Coin", 70), ("side", "Bet", 80), ("count", "Contracts", 90),
-                ("price", "Price", 80), ("cost", "Cost with fee", 110), ("status", "   Status", 130),
-                ("pnl", "Profit", 90))
+        cols = (("when", "Time", 125), ("coin", "Coin", 55), ("side", "Bet", 60), ("count", "Contracts", 85),
+                ("price", "Price", 60), ("cost", "Cost with fee", 110), ("odds", "Bot's odds", 85), ("status", "   Status", 120),
+                ("pnl", "Profit", 80))
         self.table = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", selectmode="browse")
         for c, title, w in cols:
-            right = c in ("count", "price", "cost", "pnl")
+            right = c in ("count", "price", "cost", "odds", "pnl")
             self.table.heading(c, text=title, anchor="e" if right else "w")
             self.table.column(c, width=self.px(w), anchor="e" if right else "w")
         sb = ttk.Scrollbar(box, orient="vertical", command=self.table.yview)
@@ -483,6 +487,16 @@ class App(tk.Tk):
                 self.label(box, "" if f[3] == "$" else f[3], 11, MUTED, width=2).grid(row=i, column=3, padx=self.px(4))
                 e.bind("<KeyRelease>", self.unsaved)
                 self.fields[f[0]] = e
+            if group is TRADING:
+                self.favorites = tk.BooleanVar(value=bool(self.cfg.get("favorites_only")))
+                t = tk.Frame(box, bg=PANEL)
+                t.grid(row=len(group) + 1, column=0, columnspan=4, sticky="w", pady=self.px(5))
+                tk.Checkbutton(t, text="Only bet on the side the bot thinks is more likely", variable=self.favorites,
+                               command=self.unsaved, bg=PANEL, fg=TEXT, selectcolor=FIELD, font=(FONT, 11),
+                               activebackground=PANEL, activeforeground=TEXT, highlightthickness=0, bd=0, padx=0,
+                               cursor="hand2").pack(anchor="w")
+                self.label(t, "Skips long shots, even cheap ones. Fewer bets, and it loses less often.",
+                           10, MUTED).pack(anchor="w")
 
     def account(self, p):
         self.label(p, "Kalshi account", 16, bold=True).pack(anchor="w", pady=(0, self.px(12)))
@@ -591,6 +605,7 @@ class App(tk.Tk):
             self.fields[x[0]].insert(0, shown(self.cfg, x))
         for c, v in self.coins.items():
             v.set(f"KX{c}15M" in self.cfg["series"])
+        self.favorites.set(bool(self.cfg.get("favorites_only")))
         self.load_key()
         self.test_key()
 
@@ -651,7 +666,7 @@ class App(tk.Tk):
     def save(self):
         try:
             vals = parse_settings({k: e.get() for k, e in self.fields.items()},
-                                  [c for c, v in self.coins.items() if v.get()])
+                                  [c for c, v in self.coins.items() if v.get()], self.favorites.get())
             save_config(HERE / "config.toml", vals)
         except (ValueError, OSError) as e:
             return self.saved.config(text=str(e), fg=AMBER)
@@ -710,7 +725,7 @@ class App(tk.Tk):
 
         def work():
             try:
-                self.q.put(("update", update.check(VERSION), None, asked))
+                self.q.put(("update", update.check(BUILD), None, asked))
             except Exception as e:
                 self.q.put(("update", None, f"Couldn't check: {str(e)[:120]}", asked))
         threading.Thread(target=work, daemon=True).start()
@@ -718,9 +733,9 @@ class App(tk.Tk):
     def show_update(self, info, error, asked):
         if info:
             self.update_info = info
-            self.update_btn.config(text=f"Update to {info['version']}")
+            self.update_btn.config(text=f"Update to {update.name(info)}")
             self.update_btn.pack(side="bottom", fill="x", padx=self.px(16), pady=(0, self.px(14)))
-            self.upd_msg.config(text=f"Version {info['version']} is ready. Click the green Update button.", fg=GREEN)
+            self.upd_msg.config(text=f"Version {update.name(info)} is ready. Click the green Update button.", fg=GREEN)
         elif error:
             if asked:
                 self.upd_msg.config(text=error, fg=AMBER)
@@ -734,7 +749,7 @@ class App(tk.Tk):
         notes = "\n".join(f"• {str(n)[:200]}" for n in i.get("notes", [])[:8])
         stop = "\n\nThe bot is running and will be stopped. Any open bet stays open until its window ends." \
             if self.running() else ""
-        if not messagebox.askyesno(f"Update to version {i['version']}?", f"What's new:\n{notes}{stop}\n\n"
+        if not messagebox.askyesno(f"Update to version {update.name(i)}?", f"What's new:\n{notes}{stop}\n\n"
                                    "Your key, settings and trades stay as they are. The app will reopen, "
                                    "and you press Start when you're ready.\n\nUpdate now?", parent=self):
             return
@@ -833,8 +848,10 @@ class App(tk.Tk):
 
     def add_log(self, when, msg, level):
         msg = re.sub(r"\bKX([A-Z]+)15M(-\S+)?", r"\1", msg).replace(" | ", ": ")
-        tag = "bad" if level >= logging.WARNING else "trade" if re.search(r"BUY|settled", msg) else ""
-        msg = msg.replace("BUY YES", "bet Up").replace("BUY NO", "bet Down").replace("PAPER", "Practice")
+        tag = ("bad" if level >= logging.WARNING else "buy" if re.search(r"\b(LIVE|PAPER) BUY ", msg) else
+               "won" if "settled: WON" in msg else "lost" if "settled: LOST" in msg else "")
+        msg = msg.replace("BUY YES", "bet Up").replace("BUY NO", "bet Down").replace("PAPER", "Practice")\
+            .replace("LIVE", "Real money").replace(" NO x", " Down x").replace(" YES x", " Up x")
         self.logtext.config(state="normal")
         self.logtext.insert("end", f"{when}   {msg}\n", tag)
         if int(self.logtext.index("end-1c").split(".")[0]) > 500:
@@ -863,7 +880,7 @@ class App(tk.Tk):
                     if not a[0]:
                         return self.reopen()
                     self.updating = False
-                    self.update_btn.config(text=f"Update to {self.update_info['version']}", state="normal")
+                    self.update_btn.config(text=f"Update to {update.name(self.update_info)}", state="normal")
                     messagebox.showerror("Update didn't install", f"{a[0]}\n\nYou still have version {VERSION}, "
                                          "and it still works.", parent=self)
                 elif kind == "stopped":
@@ -1039,7 +1056,7 @@ class App(tk.Tk):
             self.table.insert("", "end", tags=("win" if (r["pnl"] or 0) > 0 else "loss",) if done else (), values=(
                 datetime.fromtimestamp(r["ts"]).strftime("%b %d, %I:%M %p").replace(" 0", " "),
                 c.group(1) if c else r["ticker"], "Up" if r["side"] == "yes" else "Down", f"{r['count']:g}",
-                f"{r['price'] * 100:.3g}¢", dollars(r["count"] * r["price"] + r["fee"]), "   " + status,
+                f"{r['price'] * 100:.3g}¢", dollars(r["count"] * r["price"] + r["fee"]), self.odds(r), "   " + status,
                 dollars(r["pnl"], True) if done else ""))
         self.no_trades.place_forget()
         if not rows:
@@ -1065,6 +1082,13 @@ class App(tk.Tk):
             l.config(text=vals.get(k, "-"), fg=color(pnl) if k == "pnl" and n else TEXT)
         self.show_test()
         self.draw_curve()
+
+    def odds(self, r):
+        """The bot's own odds for the side it bought, when it bought."""
+        if r["odds"] is not None:
+            return f"{r['odds']:.0%}"
+        w = self.cfg["model_weight"]   # trades from before 6.1 only saved the blended odds
+        return f"~{min(1, max(0, (r['p_win'] - (1 - w) * r['price']) / w)):.0%}" if w > 0 and r["p_win"] else ""
 
     def show_test(self):
         s = self.store.test_stats()
