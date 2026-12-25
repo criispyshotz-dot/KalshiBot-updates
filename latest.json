@@ -1,10 +1,11 @@
 {
-  "version": 8,
-  "name": "6.2",
-  "sha256": "9d480b223e5201a77ff7516e7e051c479bbc46cf7aafbcd77a9ccb6d87ee1585",
+  "version": 9,
+  "name": "7.0",
+  "sha256": "72e909e5b6c1783923ed73f216ff2a567873b02cb96c3afefee0a9cf4659703e",
   "notes": [
-    "Fixed: the bot thought coins were jumpier than they are, so it kept buying long shots",
-    "It adjusts faster when the market calms down or speeds up",
-    "Expect far fewer bets. This does not prove the bot can beat Kalshi's prices"
+    "Waiting offers: makes an offer and waits instead of paying the listed price",
+    "Practice tests both ways side by side, shown on the Results page",
+    "New checkbox in Settings to use waiting offers with real money (off until you tick it)",
+    "Bet size is now called How bold to bet"
   ]
 }

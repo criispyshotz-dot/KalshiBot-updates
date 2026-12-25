@@ -84,7 +84,7 @@ def export(folder, trades_db, out):
     """One zip with the recording and results. No key, no account details."""
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path, tables in ((folder / "recorder.db", ("seen",)),
-                             (trades_db, ("trades", "forecasts", "early_test"))):
+                             (trades_db, ("trades", "forecasts"))):
             if not path.exists():
                 continue
             db = sqlite3.connect(path, timeout=10)

@@ -2,6 +2,7 @@
 import json
 import queue
 import time
+from collections import deque
 
 from websockets.exceptions import ConnectionClosed  # noqa: F401  (raised by recv, handled by Stream)
 from websockets.sync.client import connect
@@ -139,6 +140,74 @@ class BookStream(Stream):
                     side.pop(p, None)
                     if n < 0:
                         raise RuntimeError("book went below zero")
+
+
+class TradeStream(Stream):
+    """Trades as they happen on Kalshi, so practice only counts an offer as taken if it really would be."""
+    name, quiet = "Kalshi trades", True
+
+    def __init__(self, signer, url=WS):
+        super().__init__()
+        self.signer, self.url = signer, url
+        self.want, self.live, self.seen, self.epoch = {}, {}, {}, 0
+
+    def watch(self, ticker):
+        now = time.time()
+        with self.lock:
+            self.want[ticker] = now
+            for t in [t for t, at in self.want.items() if now - at > 60]:
+                for d in (self.want, self.live, self.seen):
+                    d.pop(t, None)
+
+    def ready(self, ticker):
+        with self.lock:
+            return time.time() - self.live.get(ticker, float("inf")) >= 1
+
+    def since(self, ticker, start):
+        with self.lock:
+            return [x for x in self.seen.get(ticker, ()) if x[0] >= start]
+
+    def dropped(self):
+        with self.lock:
+            self.live.clear()
+            self.epoch += 1
+
+    def run(self):
+        sid, seq, cmd, asked = None, None, 0, set()
+        head = self.signer.headers("GET", "/trade-api/ws/v2")
+        with connect(self.url, additional_headers=head, open_timeout=10) as ws:
+            while not self.stopped.is_set():
+                with self.lock:
+                    new = [t for t in self.want if t not in asked]
+                if new and (sid is not None or not asked):
+                    cmd += 1
+                    ws.send(json.dumps({"id": cmd, "cmd": "subscribe", "params": {
+                        "channels": ["trade"], "market_tickers": new}} if not asked else {
+                        "id": cmd, "cmd": "update_subscription", "params": {
+                            "sids": [sid], "market_tickers": new, "action": "add_markets"}}))
+                    asked.update(new)
+                    if sid is not None:
+                        with self.lock:
+                            self.live.update(dict.fromkeys(new, time.time()))
+                try:
+                    m = json.loads(ws.recv(timeout=0.5))
+                except TimeoutError:
+                    continue
+                if m.get("type") == "error":
+                    raise RuntimeError(m.get("msg"))
+                if m.get("type") == "subscribed":
+                    sid = m["msg"]["sid"]
+                    with self.lock:
+                        self.live.update(dict.fromkeys(asked, time.time()))
+                if "seq" in m:
+                    if seq is not None and m["seq"] != seq + 1:
+                        raise RuntimeError("missed a message")
+                    seq = m["seq"]
+                if m.get("type") == "trade" and not m["msg"].get("is_block_trade"):
+                    d = m["msg"]
+                    with self.lock:
+                        self.seen.setdefault(d["market_ticker"], deque(maxlen=20000)).append(
+                            (time.time(), float(d["yes_price_dollars"])))
 
 
 class Tape(Stream):

@@ -22,6 +22,10 @@ min_seconds_left = 20
 max_seconds_left = 840
 confirmations = 2           # the signal must hold for this many checks in a row
 
+# ---- Waiting offers ----
+wait_real = false           # true = real money makes offers and waits, instead of paying the listed price
+                            # (practice always tests both ways side by side)
+
 # ---- Model ----
 vol_adjust = 1.0            # above 1 = coins treated as jumpier than measured, which favors long shots
 vol_half_life = 120         # seconds; how fast older price moves stop counting

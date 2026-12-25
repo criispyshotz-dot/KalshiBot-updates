@@ -16,18 +16,17 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import bot as core
-import early
 import recorder
 import update
 from exchange import Kalshi
 from feed import IndexFeed, ProxyFeed
 from start import find_key
 from store import GATE_T, GATE_TRADES, Store
-from stream import BookStream
+from stream import BookStream, TradeStream
 
 HERE = core.HERE
-VERSION = "6.2"
-BUILD = 8   # goes up by one every release; this is what the updater compares
+VERSION = "7.0"
+BUILD = 9   # goes up by one every release; this is what the updater compares
 WIN = sys.platform == "win32"
 FONT = "Segoe UI" if WIN else "Liberation Sans"
 BG, PANEL, LINE, FIELD = "#15181d", "#1e2229", "#313742", "#282d36"
@@ -41,7 +40,7 @@ MONEY = [
     ("max_daily_loss", "Stop for the day after losing", "Real money only.", "$", 1, 0.5, 5000),
     ("max_total_loss", "Stop completely after losing", "Real money only. Counts every live trade so far.", "$", 1, 0.5, 20000),
     ("bankroll", "Money the bot plans with", "Bets are sized from this, or from your balance if that's lower.", "$", 1, 1, 100000),
-    ("kelly_fraction", "Bet size", "Higher means bigger bets and bigger swings. 10% is cautious.", "%", 100, 1, 50),
+    ("kelly_fraction", "How bold to bet", "Share of the suggested bet it really uses. Higher means bigger swings. 10% is cautious.", "%", 100, 1, 50),
 ]
 TRADING = [
     ("min_edge", "Smallest profit worth trading for", "Expected profit per contract, after fees. Lower means more trades, but weaker ones.", "¢", 100, 0.5, 20),
@@ -60,7 +59,7 @@ def shown(cfg, field):
     return f"{cfg[field[0]] * field[4]:g}"
 
 
-def parse_settings(raw, coins, favorites=False):
+def parse_settings(raw, coins, favorites=False, wait_real=False):
     """Turns what was typed into config values. Raises ValueError with a readable reason."""
     out = {}
     for key, label, _, unit, scale, lo, hi in MONEY + TRADING:
@@ -78,6 +77,7 @@ def parse_settings(raw, coins, favorites=False):
         raise ValueError("Pick at least one coin.")
     out["series"] = [f"KX{c}15M" for c in coins]
     out["favorites_only"] = bool(favorites)
+    out["wait_real"] = bool(wait_real)
     return out
 
 
@@ -136,7 +136,8 @@ class Worker(threading.Thread):
 
     def __init__(self, mode, q, seed=None):
         super().__init__(daemon=True)
-        self.mode, self.q, self.bot, self.feed, self.balance, self.stream = mode, q, None, None, None, None
+        self.mode, self.q, self.bot, self.feed, self.balance = mode, q, None, None, None
+        self.stream = self.trades = None
         self.halt, self.seed = threading.Event(), seed or {}
 
     def stop(self):
@@ -162,7 +163,9 @@ class Worker(threading.Thread):
                     self.feed.add(s, t, p)
             self.feed.start()
             self.stream = BookStream(signer).start() if signer else None
-            b = core.Bot(self.mode, cfg, api, self.feed, Store(HERE / cfg["database"]), stream=self.stream)
+            self.trades = TradeStream(signer).start() if signer and self.mode == "paper" else None
+            b = core.Bot(self.mode, cfg, api, self.feed, Store(HERE / cfg["database"]), stream=self.stream,
+                         trades=self.trades)
             b.stop = self.halt
             b.setup()
             if signer:
@@ -179,7 +182,7 @@ class Worker(threading.Thread):
             error = f"{type(e).__name__}: {e}"
         finally:
             self.halt.set()   # also ends the recorder and the balance check
-            for f in (self.feed, self.stream):
+            for f in (self.feed, self.stream, self.trades):
                 if f:
                     f.stopped.set()
             if lock:
@@ -374,8 +377,8 @@ class App(tk.Tk):
         self.trades_title.pack(anchor="w", pady=(0, self.px(12)))
         box = tk.Frame(p, bg=PANEL)
         box.pack(fill="both", expand=True)
-        cols = (("when", "Time", 125), ("coin", "Coin", 55), ("side", "Bet", 60), ("count", "Contracts", 85),
-                ("price", "Price", 60), ("cost", "Cost with fee", 110), ("odds", "Bot's odds", 85), ("status", "   Status", 120),
+        cols = (("when", "Time", 122), ("coin", "Coin", 55), ("side", "Bet", 55), ("how", "Bought by", 75), ("count", "Contracts", 78),
+                ("price", "Price", 55), ("cost", "Cost with fee", 100), ("odds", "Bot's odds", 80), ("status", "   Status", 115),
                 ("pnl", "Profit", 80))
         self.table = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", selectmode="browse")
         for c, title, w in cols:
@@ -413,21 +416,20 @@ class App(tk.Tk):
             self.res[k].pack(anchor="w")
         q = self.panel(p)
         q.pack(side="bottom", fill="x", pady=(self.px(16), 0))
-        self.label(q, "Early-selling test (pretend money)", 13, bold=True).pack(anchor="w")
-        self.test_msg = self.label(q, "", 10, MUTED, wraplength=self.px(800))
-        self.test_msg.pack(anchor="w", pady=(self.px(2), self.px(6)))
+        self.label(q, "Two ways to buy", 13, bold=True).pack(anchor="w")
+        self.ways_msg = self.label(q, "", 10, MUTED, wraplength=self.px(800))
+        self.ways_msg.pack(anchor="w", pady=(self.px(2), self.px(6)))
         row = tk.Frame(q, bg=PANEL)
         row.pack(fill="x")
-        self.test_vals = {}
-        for i, (k, title) in enumerate((("hold", "Hold to the end"),
-                                        ("quick", f"Sell once up {early.WIN * 100:.0f}¢"),
-                                        ("cut", f"Same, and cut losses at {early.CUT * 100:.0f}¢"))):
-            f = tk.Frame(row, bg=PANEL)
-            f.grid(row=0, column=i, sticky="w")
-            row.columnconfigure(i, weight=1, uniform="t")
-            self.label(f, title, 10, MUTED).pack(anchor="w")
-            self.test_vals[k] = self.label(f, "-", 14, bold=True)
-            self.test_vals[k].pack(anchor="w")
+        self.ways = {}
+        for i, title in enumerate(("", "Bets", "Win rate", "Needed", "Per contract", "Profit")):
+            row.columnconfigure(i, weight=1, uniform="w")
+            self.label(row, title, 10, MUTED).grid(row=0, column=i, sticky="w")
+        for r, (k, title) in enumerate((("take", "Listed price"), ("wait", "Waiting offers")), 1):
+            self.label(row, title, 11).grid(row=r, column=0, sticky="w")
+            self.ways[k] = [self.label(row, "-", 11, bold=True) for _ in range(5)]
+            for i, l in enumerate(self.ways[k], 1):
+                l.grid(row=r, column=i, sticky="w", pady=self.px(2))
         e = self.panel(p)
         e.pack(fill="both", expand=True)
         self.label(e, "Profit over time", 13, bold=True).pack(anchor="w")
@@ -497,6 +499,16 @@ class App(tk.Tk):
                                cursor="hand2").pack(anchor="w")
                 self.label(t, "Skips long shots, even cheap ones. Fewer bets, and it loses less often.",
                            10, MUTED).pack(anchor="w")
+        box = self.panel(inner)
+        box.pack(fill="x", pady=(0, self.px(14)))
+        self.label(box, "Waiting offers", 13, bold=True).pack(anchor="w", pady=(0, self.px(4)))
+        self.wait_real = tk.BooleanVar(value=bool(self.cfg.get("wait_real")))
+        tk.Checkbutton(box, text="Use waiting offers with real money", variable=self.wait_real, command=self.unsaved,
+                       bg=PANEL, fg=TEXT, selectcolor=FIELD, font=(FONT, 11), activebackground=PANEL,
+                       activeforeground=TEXT, highlightthickness=0, bd=0, padx=0, cursor="hand2").pack(anchor="w")
+        self.label(box, "Real money then makes offers and waits for someone to take them, instead of buying at the listed "
+                        "price. It only offers on the likelier side, at 6¢ or more of value. Practice always tests both.",
+                   10, MUTED, wraplength=self.px(700)).pack(anchor="w")
 
     def account(self, p):
         self.label(p, "Kalshi account", 16, bold=True).pack(anchor="w", pady=(0, self.px(12)))
@@ -606,6 +618,7 @@ class App(tk.Tk):
         for c, v in self.coins.items():
             v.set(f"KX{c}15M" in self.cfg["series"])
         self.favorites.set(bool(self.cfg.get("favorites_only")))
+        self.wait_real.set(bool(self.cfg.get("wait_real")))
         self.load_key()
         self.test_key()
 
@@ -666,7 +679,7 @@ class App(tk.Tk):
     def save(self):
         try:
             vals = parse_settings({k: e.get() for k, e in self.fields.items()},
-                                  [c for c, v in self.coins.items() if v.get()], self.favorites.get())
+                                  [c for c, v in self.coins.items() if v.get()], self.favorites.get(), self.wait_real.get())
             save_config(HERE / "config.toml", vals)
         except (ValueError, OSError) as e:
             return self.saved.config(text=str(e), fg=AMBER)
@@ -818,9 +831,11 @@ class App(tk.Tk):
                 self.go("Account")
                 return self.key_msg.config(text="Add your key here before trading real money.", fg=AMBER)
             c = self.cfg
-            proven = self.store.stats("paper")["pass"]
+            wait = bool(c.get("wait_real"))
+            proven = self.store.stats("paper", "wait" if wait else "take")["pass"]
             if not messagebox.askyesno("Trade real money?", (
-                    f"The bot will place real orders on your Kalshi account.\n\n"
+                    f"The bot will place real orders on your Kalshi account, "
+                    + ("by making offers and waiting" if wait else "buying at the listed price") + ".\n\n"
                     f"Per window: up to {dollars(c['max_risk_per_trade'])}\n"
                     f"Per day: up to {dollars(c['max_daily_loss'])}\n"
                     f"In total: up to {dollars(c['max_total_loss'])}\n\n"
@@ -1013,7 +1028,7 @@ class App(tk.Tk):
     def draw_curve(self):
         c = self.curve
         c.delete("all")
-        eq, W, H = self.store.equity(self.mode.get()), c.winfo_width(), c.winfo_height()
+        eq, W, H = self.store.equity(self.mode.get(), self.shown_kind()), c.winfo_width(), c.winfo_height()
         if W < 50:
             return
         if len(eq) < 3:
@@ -1033,14 +1048,18 @@ class App(tk.Tk):
                       font=(FONT, 10, "bold"))
 
     # ----- history -----
+    def shown_kind(self):
+        """Practice totals cover listed-price bets only, so its waiting offers don't mix in. Real money is everything."""
+        return None if self.mode.get() == "live" else "take"
+
     def refresh_history(self):
         if not hasattr(self, "curve"):
             return  # still building the window
-        m, s = self.mode.get(), self.store.stats(self.mode.get())
+        m, s = self.mode.get(), self.store.stats(self.mode.get(), self.shown_kind())
         name = "Real money" if m == "live" else "Practice"
         pnl = s.get("pnl", 0.0)
         color = lambda x: GREEN if x > .004 else RED if x < -.004 else TEXT
-        today = self.store.today(m)
+        today = self.store.today(m, self.shown_kind())
         self.cards["today"].config(text=dollars(today, True), fg=color(today))
         self.cards["total"].config(text=dollars(pnl, True), fg=color(pnl))
         self.cards["trades"].config(text=str(s["n"]))
@@ -1055,7 +1074,8 @@ class App(tk.Tk):
             c = re.match(r"KX([A-Z]+)15M", r["ticker"])
             self.table.insert("", "end", tags=("win" if (r["pnl"] or 0) > 0 else "loss",) if done else (), values=(
                 datetime.fromtimestamp(r["ts"]).strftime("%b %d, %I:%M %p").replace(" 0", " "),
-                c.group(1) if c else r["ticker"], "Up" if r["side"] == "yes" else "Down", f"{r['count']:g}",
+                c.group(1) if c else r["ticker"], "Up" if r["side"] == "yes" else "Down",
+                "Offer" if r["kind"] == "wait" else "Listed", f"{r['count']:g}",
                 f"{r['price'] * 100:.3g}¢", dollars(r["count"] * r["price"] + r["fee"]), self.odds(r), "   " + status,
                 dollars(r["pnl"], True) if done else ""))
         self.no_trades.place_forget()
@@ -1080,7 +1100,7 @@ class App(tk.Tk):
             "expected": f"{s['expected']:.0%}", "drawdown": dollars(s["drawdown"]), "n": str(n)}
         for k, l in self.res.items():
             l.config(text=vals.get(k, "-"), fg=color(pnl) if k == "pnl" and n else TEXT)
-        self.show_test()
+        self.show_ways()
         self.draw_curve()
 
     def odds(self, r):
@@ -1090,25 +1110,29 @@ class App(tk.Tk):
         w = self.cfg["model_weight"]   # trades from before 6.1 only saved the blended odds
         return f"~{min(1, max(0, (r['p_win'] - (1 - w) * r['price']) / w)):.0%}" if w > 0 and r["p_win"] else ""
 
-    def show_test(self):
-        s = self.store.test_stats()
-        n = s["n"]
-        for k, l in self.test_vals.items():
-            v = s[k]["pnl"]
-            l.config(text=f"{dollars(v, True)}, won {s[k]['win']:.0%}" if n else "-",
-                     fg=GREEN if v > .004 else RED if v < -.004 else TEXT)
-        best = max(("quick", "cut"), key=lambda k: s[k]["t"])
-        if not n:
-            msg = "Runs in the background in both modes and never places orders. Nothing finished yet."
-        elif n < early.NEEDED:
-            msg = f"{n} of {early.NEEDED} bets finished. Too early to pick a winner. Never places real orders."
-        elif s[best]["t"] >= 2.3:
-            msg = f"After {n} bets, selling early looks better than holding by more than luck."
-        elif max(s["quick"]["t"], s["cut"]["t"]) <= -2:
-            msg = f"After {n} bets, holding to the end looks better."
+    def show_ways(self):
+        """Buying at the listed price next to making offers and waiting."""
+        m = self.mode.get()
+        n = 0
+        for k, cells in self.ways.items():
+            s = self.store.stats(m, k)
+            if k == "wait":
+                n = s["n"]
+            vals = ("0", "-", "-", "-", "-") if not s["n"] else (
+                str(s["n"]), f"{s['wins'] / s['n']:.0%}", f"{s['needed']:.0%}", f"{s['each'] * 100:+.1f}¢",
+                dollars(s["pnl"], True))
+            for l, v in zip(cells, vals):
+                l.config(text=v, fg=TEXT)
+            if s["n"]:
+                for l in cells[3:]:
+                    l.config(fg=GREEN if s["pnl"] > .004 else RED if s["pnl"] < -.004 else TEXT)
+        if m == "live":
+            msg = ("Real money is using waiting offers." if self.cfg.get("wait_real") else
+                   "Real money is buying at the listed price. You can switch it in Settings.")
         else:
-            msg = f"After {n} bets, there's no clear winner."
-        self.test_msg.config(text=msg)
+            msg = ("Practice runs both side by side. An offer only counts as taken when real trades go through its price."
+                   + ("" if n >= GATE_TRADES else f" Give it {GATE_TRADES} before you trust it."))
+        self.ways_msg.config(text=msg)
 
 
 def main():

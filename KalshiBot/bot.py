@@ -19,10 +19,10 @@ from pathlib import Path
 import requests
 
 import model
-from early import EarlyTest
 from exchange import Kalshi, OrderRejected, OrderUnknown, Signer
 from feed import IndexFeed, ProxyFeed
 from store import CHECKPOINTS, Store
+from waiter import Waiter, value
 
 HERE = Path(__file__).resolve().parent
 log = logging.getLogger("bot")
@@ -123,19 +123,20 @@ class LiveBooks:
 
 
 class Bot:
-    def __init__(self, mode, cfg, api, feed, store, clock=time.time, sleep=time.sleep, stream=None):
+    def __init__(self, mode, cfg, api, feed, store, clock=time.time, sleep=time.sleep, stream=None, trades=None):
         self.mode, self.cfg, self.api, self.feed, self.store = mode, cfg, api, feed, store
         self.clock, self.sleep = clock, sleep
         self.markets, self.rates, self.streak = {}, {}, {}
         self.done, self.said, self.settle_at = set(), {}, 0
         self.books = LiveBooks(api, stream, clock)
-        self.early = EarlyTest(store, cfg, clock)
         self.stop = threading.Event()
+        self.waiter = Waiter(self, trades)
         self.state, self.now_on = {}, None   # what the desktop app shows, per series
 
     def setup(self):
         for t in self.store.recover(self.mode):
             log.warning("order on %s was cut off by a restart; counted as a loss, check Kalshi", t)
+        self.waiter.recover()
         for s in self.cfg["series"]:
             info = self.api.series(s)
             kind = info.get("fee_type", "quadratic")
@@ -211,11 +212,10 @@ class Bot:
             return self.say(t, "order book is empty on one side")
         self.show(up=book.cost("yes"), down=book.cost("no"), up_size=book.size("yes"), down_size=book.size("no"))
         rate = self.rates[series]
-        self.test(self.early.prices, t, book, rate)
         p, why = self.fair(series, m)
         if p is None:
             self.streak[t] = 0
-            self.test(self.early.signal, t, None, rate, 0)
+            self.offers(series, t, book, None, left)
             return self.say(t, why)
         self.show(model=p)
         for c in CHECKPOINTS:
@@ -223,9 +223,17 @@ class Bot:
                 self.store.forecast(t, c, p, book.mid, self.feed.official)
         in_time = self.cfg["min_seconds_left"] <= left <= self.cfg["max_seconds_left"]
         sig, why = model.find_signal(p, book, self.cfg, rate)
-        self.test(self.early.signal, t, sig if in_time else None, rate, book.size(sig.side) if sig else 0)
-        if t in self.done or self.store.traded(self.mode, t):
-            return self.show(msg="skipping this window" if t in self.done else "holding a bet")
+        if t in self.done or self.store.traded(self.mode, t, None if self.mode == "live" else "take"):
+            self.offers(series, t, book, p, left)
+            waiting = t in self.waiter.offers and self.mode == "live"
+            return waiting or self.show(msg="skipping this window" if t in self.done else "holding a bet")
+        self.offers(series, t, book, p, left)
+        if self.mode == "live" and self.waiter.on:   # real money does one or the other, never both
+            if t not in self.waiter.offers and not self.store.traded("live", t):
+                best = value(p, book, self.cfg).edge
+                self.say(t, f"watching for an offer | {left:.0f}s left, model {p:.0%}, market {book.mid:.0%}, "
+                            + (f"value {best * 100:+.1f}c" if best > -1 else "price out of range"))
+            return
         if not in_time:
             self.streak[t] = 0
             return self.show(msg="too early or too late in the window to trade")
@@ -237,33 +245,42 @@ class Bot:
         self.streak[t] = 0
         self.enter(series, t, sig, book, rate)
 
-    def test(self, fn, *args):
-        """The pretend-money test must never be able to disturb real trading."""
+    def offers(self, *args):
+        """Waiting offers must never be able to break the rest of the bot."""
         try:
-            fn(*args)
+            self.waiter.look(*args)
         except Exception as e:
-            self.say("TEST", f"early-selling test problem: {type(e).__name__}: {e}")
+            log.warning("waiting offers: %s: %s (will retry)", type(e).__name__, e)
 
-    def enter(self, series, t, sig, book, rate):
+    def allowance(self, series, t, sig, rate):
+        """Real money only: (what to size from, most that may be spent), or None for no trade."""
         if (HERE / "STOP").exists():
             return self.say("STOP", "STOP file present, not opening trades")
-        room = self.store.room("live", self.cfg) if self.mode == "live" else float("inf")
+        room = self.store.room("live", self.cfg)
         if room <= 0:
             return self.say("LIMIT", "loss limit reached, not opening trades")
-        bankroll = self.cfg["bankroll"]
+        total, shards = self.api.balances()
+        cash = spendable(total, shards, self.markets[series]["shard"])
+        if cash < sig.price + model.taker_fee(1, sig.price, rate):
+            self.done.add(t)
+            return log.warning("%s  found a trade, but only $%.2f is in your crypto balance. "
+                               "Move money there at %s", t, cash, MOVE_MONEY)
+        if self.api.position(t):
+            self.done.add(t)
+            return log.info("%s  you already hold a position here, skipping", t)
+        return min(self.cfg["bankroll"], total), min(room, cash)
+
+    def enter(self, series, t, sig, book, rate):
         avail = book.size(sig.side)
         if self.mode == "live":
-            total, shards = self.api.balances()
-            cash = spendable(total, shards, self.markets[series]["shard"])
-            bankroll, room = min(bankroll, total), min(room, cash)
-            if cash < sig.price + model.taker_fee(1, sig.price, rate):
-                self.done.add(t)
-                return log.warning("%s  found a trade, but only $%.2f is in your crypto balance. "
-                                   "Move money there at %s", t, cash, MOVE_MONEY)
-            if self.api.position(t):
-                self.done.add(t)
-                return log.info("%s  you already hold a position here, skipping", t)
+            size = self.allowance(series, t, sig, rate)
+            if size is None:
+                return
+            bankroll, room = size
         else:
+            if (HERE / "STOP").exists():
+                return self.say("STOP", "STOP file present, not opening trades")
+            bankroll, room = self.cfg["bankroll"], float("inf")
             avail *= self.cfg["paper_depth_share"]
         n = model.size_order(sig, bankroll, room, avail, self.cfg, rate)
         if n < 1:
@@ -342,15 +359,19 @@ class Bot:
                          "WON" if pnl > 0 else "LOST", "+" if pnl > 0 else "-", abs(pnl))
 
     def run(self):
-        while not self.stop.is_set():
-            began = self.clock()
-            for s in self.cfg["series"]:
-                if self.stop.is_set():
-                    return
-                self.guard(self.step, s)
-            self.guard(self.settle)
-            pace = 0.4 if self.books.live else self.cfg["poll_seconds"]
-            self.sleep(max(0.05, pace - (self.clock() - began)))
+        try:
+            while not self.stop.is_set():
+                began = self.clock()
+                for s in self.cfg["series"]:
+                    if self.stop.is_set():
+                        return
+                    self.guard(self.step, s)
+                self.waiter.tend()
+                self.guard(self.settle)
+                pace = 0.4 if self.books.live else self.cfg["poll_seconds"]
+                self.sleep(max(0.05, pace - (self.clock() - began)))
+        finally:
+            self.waiter.close()
 
     def guard(self, fn, *args):
         try:

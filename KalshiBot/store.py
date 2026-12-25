@@ -17,41 +17,50 @@ class Store:
         CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY, mode TEXT, ts REAL, ticker TEXT,
           side TEXT, count REAL, price REAL, fee REAL, p_win REAL, edge REAL, status TEXT, pnl REAL);
         CREATE TABLE IF NOT EXISTS forecasts(ticker TEXT, left INTEGER, model REAL, market REAL,
-          official INTEGER, result REAL, PRIMARY KEY(ticker, left));
-        CREATE TABLE IF NOT EXISTS early_test(id INTEGER PRIMARY KEY, ts REAL, ticker TEXT UNIQUE, side TEXT,
-          count REAL, price REAL, fee REAL, quick REAL, cut REAL, hold REAL, valid INTEGER DEFAULT 1);""")
-        if "odds" not in [c[1] for c in self.db.execute("PRAGMA table_info(trades)")]:
-            try:
-                self.run("ALTER TABLE trades ADD COLUMN odds REAL")
-            except sqlite3.OperationalError:
-                pass  # another connection added it a moment ago
+          official INTEGER, result REAL, PRIMARY KEY(ticker, left));""")
+        have = [c[1] for c in self.db.execute("PRAGMA table_info(trades)")]
+        # kind: take = bought at the listed price, wait = a waiting offer that got filled
+        for col in ("odds REAL", "kind TEXT DEFAULT 'take'", "cid TEXT"):
+            if col.split()[0] not in have:
+                try:
+                    self.run(f"ALTER TABLE trades ADD COLUMN {col}")
+                except sqlite3.OperationalError:
+                    pass  # another connection added it a moment ago
 
     def run(self, sql, *args):
         with self.db:
             return self.db.execute(sql, args)
 
-    def begin(self, mode, ticker, side, count, price, fee, p_win, edge, odds=None):
-        return self.run("INSERT INTO trades(mode,ts,ticker,side,count,price,fee,p_win,edge,odds,status) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,'pending')",
-                        mode, time.time(), ticker, side, count, price, fee, p_win, edge, odds).lastrowid
+    def begin(self, mode, ticker, side, count, price, fee, p_win, edge, odds=None, kind="take", cid=None):
+        return self.run("INSERT INTO trades(mode,ts,ticker,side,count,price,fee,p_win,edge,odds,kind,cid,status) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
+                        mode, time.time(), ticker, side, count, price, fee, p_win, edge, odds, kind, cid).lastrowid
 
     def filled(self, tid, count, price, fee):
         self.run("UPDATE trades SET count=?,price=?,fee=?,status=? WHERE id=?",
                  count, price, fee, "open" if count > 0 else "none", tid)
+
+    def drop(self, tid):
+        """An offer that was never taken leaves no trace."""
+        self.run("DELETE FROM trades WHERE id=? AND status='pending'", tid)
+
+    def waiting(self, mode):
+        return self.run("SELECT * FROM trades WHERE mode=? AND kind='wait' AND status='pending'", mode).fetchall()
 
     def unknown(self, tid):
         self.run("UPDATE trades SET status='unknown', pnl=-(count*price+fee) WHERE id=?", tid)
 
     def recover(self, mode):
         """A crash between sending an order and logging the answer leaves a pending row."""
-        rows = self.run("SELECT id,ticker FROM trades WHERE mode=? AND status='pending'", mode).fetchall()
+        rows = self.run("SELECT id,ticker FROM trades WHERE mode=? AND status='pending' AND kind='take'",
+                        mode).fetchall()
         for r in rows:
             self.unknown(r["id"])
         return [r["ticker"] for r in rows]
 
-    def traded(self, mode, ticker):
-        return self.run("SELECT 1 FROM trades WHERE mode=? AND ticker=? AND status!='none'",
-                        mode, ticker).fetchone() is not None
+    def traded(self, mode, ticker, kind=None):
+        return self.run("SELECT 1 FROM trades WHERE mode=? AND ticker=? AND status!='none' AND kind LIKE ?",
+                        mode, ticker, kind or "%").fetchone() is not None
 
     def room(self, mode, cfg, now=None):
         """Dollars that can still be risked today. Open trades count as if already lost."""
@@ -68,18 +77,11 @@ class Store:
 
     def unsettled(self):
         return [r[0] for r in self.run("SELECT ticker FROM trades WHERE status='open' UNION "
-                                       "SELECT ticker FROM forecasts WHERE result IS NULL UNION "
-                                       "SELECT ticker FROM early_test WHERE hold IS NULL")]
+                                       "SELECT ticker FROM forecasts WHERE result IS NULL")]
 
     def settle(self, ticker, yes_value):
         """yes_value: what one YES contract paid (1 or 0). Returns this market's settled trades."""
         self.run("UPDATE forecasts SET result=? WHERE ticker=?", yes_value, ticker)
-        for r in self.run("SELECT * FROM early_test WHERE ticker=? AND hold IS NULL", ticker).fetchall():
-            pay = yes_value if r["side"] == "yes" else 1 - yes_value
-            hold = r["count"] * (pay - r["price"]) - r["fee"]
-            # A plan that never sold simply held to the end.
-            self.run("UPDATE early_test SET hold=?, quick=COALESCE(quick,?), cut=COALESCE(cut,?) WHERE id=?",
-                     hold, hold, hold, r["id"])
         rows = self.run("SELECT * FROM trades WHERE ticker=? AND status='open'", ticker).fetchall()
         out = []
         for r in rows:
@@ -89,55 +91,27 @@ class Store:
             out.append((r["mode"], r["side"], r["count"], pnl))
         return out
 
-    # ----- early-selling test (pretend money) -----
-    def tests_resume(self):
-        """Bets nobody was watching while the bot was off can't be judged fairly."""
-        self.run("UPDATE early_test SET valid=0 WHERE hold IS NULL AND (quick IS NULL OR cut IS NULL)")
-
-    def test_exists(self, ticker):
-        return self.run("SELECT 1 FROM early_test WHERE ticker=?", ticker).fetchone() is not None
-
-    def test_open(self, now, ticker, side, n, price, fee):
-        return self.run("INSERT INTO early_test(ts,ticker,side,count,price,fee) VALUES(?,?,?,?,?,?)",
-                        now, ticker, side, n, price, fee).lastrowid
-
-    def test_sold(self, tid, plan, pnl):
-        assert plan in ("quick", "cut")
-        self.run(f"UPDATE early_test SET {plan}=? WHERE id=? AND {plan} IS NULL", pnl, tid)
-
-    def test_stats(self):
-        rows = self.run("SELECT * FROM early_test WHERE hold IS NOT NULL AND valid=1").fetchall()
-        n, out = len(rows), {"n": len(rows)}
-        for plan in ("hold", "quick", "cut"):
-            out[plan] = {"pnl": sum(r[plan] for r in rows),
-                         "win": sum(r[plan] > 0 for r in rows) / n if n else 0, "t": 0.0}
-            # Same bets both ways, so compare bet by bet, per dollar risked.
-            d = [(r[plan] - r["hold"]) / (r["count"] * r["price"] + r["fee"]) for r in rows]
-            if n > 1:
-                m = sum(d) / n
-                sd = math.sqrt(sum((x - m) ** 2 for x in d) / (n - 1))
-                out[plan]["t"] = m / (sd / math.sqrt(n)) if sd else 0.0
-        return out
-
-    def today(self, mode):
+    def today(self, mode, kind=None):
         """Profit from trades settled out of today's entries."""
         day = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         return self.run("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE mode=? AND ts>=? "
-                        "AND status IN ('settled','unknown')", mode, day).fetchone()[0]
+                        "AND status IN ('settled','unknown') AND kind LIKE ?", mode, day, kind or "%").fetchone()[0]
 
     def recent(self, mode, limit=300):
         return self.run("SELECT * FROM trades WHERE mode=? AND status!='none' ORDER BY id DESC LIMIT ?",
                         mode, limit).fetchall()
 
-    def equity(self, mode):
+    def equity(self, mode, kind=None):
         out, total = [0.0], 0.0
-        for r in self.run("SELECT pnl FROM trades WHERE mode=? AND status='settled' ORDER BY id", mode):
+        for r in self.run("SELECT pnl FROM trades WHERE mode=? AND status='settled' AND kind LIKE ? ORDER BY id",
+                          mode, kind or "%"):
             total += r["pnl"]
             out.append(total)
         return out
 
-    def stats(self, mode):
-        rows = self.run("SELECT * FROM trades WHERE mode=? AND status='settled'", mode).fetchall()
+    def stats(self, mode, kind=None):
+        rows = self.run("SELECT * FROM trades WHERE mode=? AND status='settled' AND kind LIKE ?",
+                        mode, kind or "%").fetchall()
         n = len(rows)
         if not n:
             return {"n": 0, "t": 0.0, "pass": False}
@@ -155,6 +129,8 @@ class Store:
         return {"n": n, "wins": sum(r["pnl"] > 0 for r in rows), "pnl": pnl, "mean": mean, "t": t,
                 "fees": sum(r["fee"] for r in rows), "drawdown": dd,
                 "expected": sum(r["p_win"] for r in rows) / n,
+                "needed": sum(r["price"] + r["fee"] / r["count"] for r in rows) / n,
+                "each": pnl / sum(r["count"] for r in rows),
                 "pass": n >= GATE_TRADES and t >= GATE_T and pnl > 0}
 
     def report(self, mode):

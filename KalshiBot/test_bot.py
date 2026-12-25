@@ -205,7 +205,7 @@ class Sim:
     def go(self, windows):
         end = self.now + 900 * windows
         while self.now < end:
-            self.bot.step("KXBTC15M"); self.bot.settle(); self.sleep(1)
+            self.bot.step("KXBTC15M"); self.bot.waiter.tend(); self.bot.settle(); self.sleep(1)
 
 
 def test_beats_a_slow_market_but_not_an_efficient_one(tmp_path):
@@ -332,64 +332,6 @@ def test_stop_ends_the_loop(tmp_path):
     s.bot.sleep = lambda x: (n.append(1), real(x), len(n) > 5 and s.bot.stop.set())
     s.bot.run()
     assert len(n) <= 8
-
-
-# ---------- early-selling test ----------
-def early_setup(tmp_path):
-    from early import EarlyTest
-    st = Store(tmp_path / "e.db")
-    return st, EarlyTest(st, dict(CFG, paper_depth_share=.5), iter(range(1, 999)).__next__)
-
-
-def test_early_quick_win_then_hold_loses(tmp_path):
-    st, e = early_setup(tmp_path)
-    sig, b = M.Signal("yes", .50, .6, .05), M.Book(.49, 100, .50, 100)
-    e.signal("T", sig, .07, 100); assert not e.waiting
-    e.signal("T", sig, .07, 100); assert e.waiting
-    e.prices("T", b, .07); n = e.open["T"]["n"]
-    e.signal("T", sig, .07, 100); e.signal("T", sig, .07, 100); assert not e.waiting   # one per window
-    e.prices("T", M.Book(.70, 100, .71, 100), .07)                          # decides to sell...
-    assert st.run("SELECT quick FROM early_test").fetchone()[0] is None      # ...but not on that look
-    e.prices("T", M.Book(.70, 100, .71, 100), .07)
-    want = n * .20 - M.taker_fee(n, .5, .07) - M.taker_fee(n, .7, .07)
-    r = st.run("SELECT * FROM early_test").fetchone()
-    assert r["quick"] == pytest.approx(want) and r["cut"] == pytest.approx(want)
-    assert "T" in st.unsettled(); st.settle("T", 0.0)
-    r = st.run("SELECT * FROM early_test").fetchone()
-    assert r["hold"] < 0 < r["quick"] and st.test_stats()["n"] == 1
-
-
-def test_early_cut_only_and_no_side(tmp_path):
-    st, e = early_setup(tmp_path)
-    sig = M.Signal("no", .50, .6, .05)
-    e.signal("T", sig, .07, 100); e.signal("T", sig, .07, 100)
-    e.prices("T", M.Book(.50, 100, .51, 100), .07)
-    e.prices("T", M.Book(.79, 100, .80, 100), .07)   # NO now sells for 20c
-    e.prices("T", M.Book(.84, 100, .85, 100), .07)   # filled at the worse next price, 15c
-    r = st.run("SELECT * FROM early_test").fetchone(); n = r["count"]
-    assert r["quick"] is None
-    assert r["cut"] == pytest.approx(n * (.15 - .50) - M.taker_fee(n, .5, .07) - M.taker_fee(n, .15, .07))
-    st.settle("T", 0.0)                               # NO wins after all
-    r = st.run("SELECT * FROM early_test").fetchone()
-    assert r["quick"] == r["hold"] > 0 > r["cut"]
-
-
-def test_early_unwatched_bets_are_left_out(tmp_path):
-    st, e = early_setup(tmp_path)
-    st.test_open(1, "T", "yes", 1, .5, .02); st.tests_resume(); st.settle("T", 1.0)
-    assert st.test_stats()["n"] == 0
-
-
-def test_early_runs_beside_live_without_orders(tmp_path):
-    s = Sim(tmp_path, mode="live", lag=25); s.pos = 7; s.go(6)   # live is blocked, the test still runs
-    assert not s.orders and s.store.test_stats()["n"] >= 2
-    assert not s.store.run("SELECT * FROM trades").fetchall()
-
-
-def test_early_failure_cannot_stop_live(tmp_path):
-    s = Sim(tmp_path, mode="live", lag=25)
-    s.bot.early.prices = s.bot.early.signal = lambda *a: 1 / 0
-    s.go(6); assert s.orders
 
 
 # ---------- updates ----------
@@ -555,7 +497,7 @@ def test_recorder_and_export(tmp_path):
     shutil.copy(B.HERE / "config.toml", tmp_path); (tmp_path / ".env").write_text("KALSHI_KEY_ID=secret")
     s.store.db.close(); R.export(tmp_path, next(tmp_path.glob("paper*.db")), tmp_path / "o.zip")
     z = zipfile.ZipFile(tmp_path / "o.zip")
-    assert set(z.namelist()) == {"seen.csv", "trades.csv", "forecasts.csv", "early_test.csv", "config.toml"}
+    assert set(z.namelist()) == {"seen.csv", "trades.csv", "forecasts.csv", "config.toml"}
     assert z.read("seen.csv").decode().splitlines()[0] == ",".join(R.COLS)
 
 
@@ -614,3 +556,196 @@ def test_old_config_multiplier_is_ignored(tmp_path):
     b.bot.cfg = dict(b.bot.cfg, vol_multiplier=5.0)
     for s in (a, b): s.sleep(300)
     assert a.bot.fair("KXBTC15M", a.bot.current("KXBTC15M")) == b.bot.fair("KXBTC15M", b.bot.current("KXBTC15M"))
+
+
+# ---------- 7.0: waiting offers ----------
+class Trades:
+    """Hand-fed Kalshi trades."""
+    def __init__(self): self.epoch, self.up, self.rows = 0, True, []
+    def watch(self, t): pass
+    def ready(self, t): return self.up
+    def since(self, t, start): return [x for x in self.rows if x[0] >= start]
+
+
+class Desk:
+    """A pretend exchange for resting orders."""
+    def __init__(self): self.sent, self.book, self.fail, self.held, self.cancels = [], {}, None, 0, []
+    def balances(self): return 200.0, {2: 200.0}
+    def position(self, t): return self.held
+    def offer(self, t, side, n, price, cid, expires):
+        self.sent.append((t, side, n, price, expires))
+        if self.fail == "lost": self.book[cid] = {"id": "o" + cid, "status": "resting", "filled": 0.0, "fee": 0.0}
+        if self.fail: raise (OrderUnknown("timeout") if self.fail in ("lost", "never") else OrderRejected(self.fail))
+        self.book[cid] = {"id": "o" + cid, "status": "resting", "filled": 0.0, "fee": 0.0}; return "o" + cid
+    def cancel(self, oid, t):
+        self.cancels.append(oid); o = self.book[oid[1:]]
+        if o["status"] == "resting": o["status"] = "canceled"; return True
+        return False
+    def find_order(self, t, cid): return dict(self.book[cid]) if cid in self.book else None
+
+
+def wait_bot(tmp_path, mode="paper", **cfg):
+    now, tr, desk = [time.time()], Trades(), Desk()
+    c = dict(CFG, wait_real=True, max_total_loss=1e9, max_daily_loss=1e9, **cfg)
+    b = B.Bot(mode, c, desk, Feed(["KXBTC15M"]), Store(tmp_path / f"{mode}w.db"), lambda: now[0],
+              lambda s: now.__setitem__(0, now[0] + s), trades=tr if mode == "paper" else None)
+    b.markets["S"] = {"ticker": "T", "shard": 2}
+    def look(p=.80, bid=.60, left=400, secs=1.0):
+        now[0] += secs; b.waiter.look("S", "T", M.Book(bid, 100, round(bid + .01, 2), 100), p, left); b.waiter.tend()
+    return b, now, tr, desk, look
+
+
+def test_offer_value_matches_the_backtest_rule():
+    from waiter import value
+    s = value(.80, M.Book(.60, 9, .61, 9), CFG)
+    assert (s.side, s.price) == ("yes", .60) and s.edge == pytest.approx(.6 * .8 + .4 * .605 - .60)
+    s = value(.20, M.Book(.39, 9, .40, 9), CFG); assert s.side == "no" and s.price == pytest.approx(.60)
+    assert value(.80, M.Book(.60, 9, .65, 9), CFG).edge < 0          # wide gap
+    assert value(.99, M.Book(.60, 9, .61, 9), CFG).edge < 0          # too far from the market: bad data
+    assert value(.99, M.Book(.93, 9, .94, 9), CFG).edge < 0          # too expensive
+
+
+def test_practice_offer_needs_a_trade_through_its_price(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path)
+    look(); assert not b.waiter.offers
+    look(); assert b.waiter.offers
+    tr.rows.append((now[0] + .2, .50)); look(); assert b.waiter.offers      # too soon: our offer wasn't there yet
+    tr.rows.append((now[0] + 1, .60)); look(secs=2); assert b.waiter.offers  # AT our price isn't enough
+    tr.rows.append((now[0] + .5, .59)); look(); assert not b.waiter.offers
+    r = b.store.recent("paper")[0]
+    assert (r["kind"], r["side"], r["price"], r["fee"], r["status"]) == ("wait", "yes", .60, 0, "open")
+    for _ in range(5): look()
+    assert len(b.store.recent("paper")) == 1 and not desk.sent               # one per window, nothing real
+    assert not b.store.traded("paper", "T", "take")                          # doesn't block the listed-price test
+
+
+def test_practice_offer_on_down(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path)
+    for _ in range(2): look(p=.2, bid=.39)
+    tr.rows.append((now[0] + 1.5, .40)); look(p=.2, bid=.39, secs=2); assert b.waiter.offers
+    tr.rows.append((now[0] + .5, .41)); look(p=.2, bid=.39)
+    assert b.store.recent("paper")[0]["side"] == "no" and b.store.recent("paper")[0]["price"] == pytest.approx(.60)
+
+
+def test_practice_offer_can_still_be_hit_while_being_pulled(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path)
+    look(); look(); look(p=.55, secs=2)          # value gone: pulling
+    tr.rows.append((now[0] + .5, .55)); look(p=.55)
+    assert b.store.recent("paper")[0]["status"] == "open"
+
+
+def test_offer_is_pulled_and_leaves_no_trace(tmp_path):
+    for i, kw in enumerate((dict(p=.55), dict(bid=.63), dict(p=None), dict(left=50))):
+        (tmp_path / str(i)).mkdir(); b, now, tr, desk, look = wait_bot(tmp_path / str(i))
+        look(); look(); assert b.waiter.offers
+        look(**kw); look(**kw); look(**kw)
+        assert not any(o["placed"] < now[0] - 3 for o in b.waiter.offers.values()) and not b.store.recent("paper"), kw
+    b, now, tr, desk, look = wait_bot(tmp_path); look(); look(); tr.epoch += 1; tr.rows.append((now[0] + 1.5, .1)); look(secs=2)
+    assert not b.waiter.offers and not b.store.recent("paper")              # stream dropped: not judged
+
+
+def test_real_offer_filled(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path, "live")
+    look(); look(); assert len(desk.sent) == 1 and desk.sent[0][4] - now[0] <= 46
+    assert b.store.room("live", dict(CFG, max_daily_loss=10, max_total_loss=10)) < 10   # counts against limits at once
+    o = next(iter(desk.book.values())); o.update(status="executed", filled=desk.sent[0][2]); look()
+    r = b.store.recent("live")[0]; assert r["status"] == "open" and r["count"] == desk.sent[0][2] and r["fee"] == 0
+    for _ in range(5): look()
+    assert len(desk.sent) == 1
+
+
+def test_real_partial_fill_is_kept_when_pulled(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path, "live")
+    b.cfg["max_risk_per_trade"] = 5.0; b.cfg["kelly_fraction"] = 1.0
+    look(); look(); n = desk.sent[0][2]; assert n > 2
+    next(iter(desk.book.values()))["filled"] = 1.0
+    look(p=.5); look(p=.5)
+    r = b.store.recent("live")[0]; assert r["count"] == 1 and r["status"] == "open" and desk.cancels
+
+
+def test_real_offer_lost_answer_is_found_not_resent(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path, "live"); desk.fail = "lost"
+    look(); look(); look(); assert len(desk.sent) == 1
+    o = next(iter(b.waiter.offers.values())); assert o["order_id"]
+    next(iter(desk.book.values())).update(status="executed", filled=1.0); look()
+    assert b.store.recent("live")[0]["count"] == 1 and len(desk.sent) == 1
+
+
+def test_real_offer_that_never_arrived(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path, "live"); desk.fail = "never"
+    look(); look()
+    for _ in range(55): look()
+    assert len(desk.sent) == 1 and b.waiter.offers                           # still waiting until it must be dead
+    desk.fail = None
+    for _ in range(12): look()
+    assert not b.store.recent("live") or b.store.recent("live")[0]["status"] == "pending"
+
+
+def test_real_offer_unmatched_position_is_booked_as_loss(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path, "live"); desk.fail = "never"
+    look(); look(); desk.held = 1
+    for _ in range(65): look()
+    assert b.store.recent("live")[0]["status"] == "unknown" and len(desk.sent) == 1
+
+
+def test_real_offer_respects_limits_positions_and_checkbox(tmp_path):
+    for i, change in enumerate(("limit", "held", "off", "cash")):
+        (tmp_path / str(i)).mkdir(); b, now, tr, desk, look = wait_bot(tmp_path / str(i), "live")
+        if change == "limit": b.cfg["max_total_loss"] = 1e-9
+        if change == "held": desk.held = 5
+        if change == "off": b.cfg["wait_real"] = False
+        if change == "cash": desk.balances = lambda: (200.0, {0: 200.0})
+        for _ in range(6): look()
+        assert not desk.sent, change
+    (tmp_path / "r").mkdir(); b, now, tr, desk, look = wait_bot(tmp_path / "r", "live"); desk.fail = "400 insufficient_balance"
+    for _ in range(9): look()
+    assert len(desk.sent) == 1 and not b.store.recent("live")
+
+
+def test_stopping_pulls_real_offers_and_restart_recovers(tmp_path):
+    b, now, tr, desk, look = wait_bot(tmp_path, "live"); look(); look()
+    b.stop.set(); b.run()
+    assert desk.cancels and not b.waiter.offers and not b.store.recent("live")
+    (tmp_path / "c").mkdir(); b, now, tr, desk, look = wait_bot(tmp_path / "c", "live"); look(); look()   # crash with an offer out
+    next(iter(desk.book.values())).update(status="executed", filled=1.0)
+    b2 = B.Bot("live", b.cfg, desk, Feed(["KXBTC15M"]), Store(tmp_path / "c" / "livew.db"), lambda: now[0], lambda s: None)
+    assert not b2.store.recover("live"); b2.waiter.recover(); b2.waiter.tend()
+    assert b2.store.recent("live")[0]["status"] == "open" and b2.store.recent("live")[0]["count"] == 1
+
+
+def test_offer_requests(server):
+    api = Kalshi(Signer("id", pem(ed25519.Ed25519PrivateKey.generate())), server["base"])
+    server["reply"] = {"order_id": "abc", "fill_count": "0.00", "remaining_count": "3.00", "ts_ms": 1}
+    assert api.offer("T", "no", 3, .60, "cid1", 123.9) == "abc"
+    b = json.loads(server["reqs"][0][3])
+    assert (b["side"], b["price"], b["count"], b["post_only"], b["expiration_time"], b["time_in_force"]) == \
+        ("ask", "0.4000", "3.00", True, 123, "good_till_canceled")
+    server["reply"] = {"orders": [{"order_id": "x", "client_order_id": "other", "status": "resting", "fill_count_fp": "0.00"},
+        {"order_id": "abc", "client_order_id": "cid1", "status": "canceled", "fill_count_fp": "2.00", "maker_fees_dollars": "0.0100"}]}
+    assert api.find_order("T", "cid1") == {"id": "abc", "status": "canceled", "filled": 2.0, "fee": .01}
+    assert api.find_order("T", "nope") is None
+
+
+def test_trade_stream():
+    from stream import TradeStream
+    got = []
+    def h(ws):
+        n = 0
+        for raw in ws:
+            m = json.loads(raw); got.append(m)
+            if m["cmd"] == "subscribe": ws.send(json.dumps({"id": 1, "type": "subscribed", "msg": {"channel": "trade", "sid": 4}}))
+            for t in m["params"]["market_tickers"]:
+                n += 1; ws.send(json.dumps({"type": "trade", "sid": 4, "seq": n, "msg": {"market_ticker": t, "yes_price_dollars": "0.4100", "count_fp": "3.00"}}))
+    s, url = ws_server(h); st = TradeStream(Signer("id", pem(ed25519.Ed25519PrivateKey.generate())), url)
+    assert not st.ready("A"); st.watch("A"); st.start()
+    assert until(lambda: st.ready("A") and st.since("A", 0)) and st.since("A", 0)[0][1] == .41 and not st.since("A", time.time() + 1)
+    st.watch("B"); assert until(lambda: st.ready("B") and st.since("B", 0))
+    assert got[1]["params"] == {"sids": [4], "market_tickers": ["B"], "action": "add_markets"}
+    e = st.epoch; st.dropped(); assert st.epoch == e + 1 and not st.ready("A"); st.stopped.set(); s.shutdown()
+
+
+def test_real_money_does_one_or_the_other(tmp_path):
+    s = Sim(tmp_path, mode="live", lag=25); s.bot.cfg["wait_real"] = True
+    d = Desk(); s.offer, s.cancel, s.find_order = d.offer, d.cancel, d.find_order
+    s.go(12); assert not s.orders and d.sent                                  # offers only, never the listed price
+    assert all(o["status"] != "resting" for o in list(d.book.values())[:-1])  # never two at once
