@@ -25,14 +25,14 @@ from store import GATE_T, GATE_TRADES, Store
 from stream import BookStream, TradeStream
 
 HERE = core.HERE
-VERSION = "7.1"
-BUILD = 10   # goes up by one every release; this is what the updater compares
+VERSION = "7.2"
+BUILD = 11   # goes up by one every release; this is what the updater compares
 WIN = sys.platform == "win32"
 FONT = "Segoe UI" if WIN else "Liberation Sans"
 BG, PANEL, LINE, FIELD = "#15181d", "#1e2229", "#313742", "#282d36"
 TEXT, MUTED = "#eceef1", "#a3abb8"
 GREEN, RED, AMBER, BLUE = "#4cc38a", "#f07167", "#f2b84b", "#6cb6ff"
-COINS = {"BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP", "DOGE": "Dogecoin"}
+COINS = {"BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP", "DOGE": "Dogecoin", "ZEC": "Zcash"}
 
 # key, label, help, unit, scale (shown value = saved value x scale), lowest, highest
 MONEY = [
@@ -497,8 +497,13 @@ class App(tk.Tk):
                              f"Only {n} finished so far, so it can still swing either way. Give it 200."))
 
     def results(self, p):
-        self.results_title = self.label(p, "", 16, bold=True)
-        self.results_title.pack(anchor="w", pady=(0, self.px(12)))
+        top = tk.Frame(p, bg=BG)
+        top.pack(fill="x", pady=(0, self.px(12)))
+        self.results_title = self.label(top, "", 16, bold=True)
+        self.results_title.pack(side="left")
+        self.pick_bar = tk.Frame(top, bg=BG)   # one score per coin
+        self.pick_bar.pack(side="right")
+        self.pick, self.picks = None, None
         v = self.panel(p)
         v.pack(fill="x")
         self.verdict = self.label(v, "", 13, bold=True)
@@ -1133,7 +1138,7 @@ class App(tk.Tk):
     def draw_curve(self):
         c = self.curve
         c.delete("all")
-        eq, W, H = self.store.equity(self.mode.get(), self.shown_kind()), c.winfo_width(), c.winfo_height()
+        eq, W, H = self.store.equity(self.mode.get(), self.shown_kind(), self.pick), c.winfo_width(), c.winfo_height()
         if W < 50:
             return
         if len(eq) < 3:
@@ -1170,6 +1175,9 @@ class App(tk.Tk):
         self.cards["trades"].config(text=str(s["n"]))
         self.trades_title.config(text=f"{name} trades")
         self.results_title.config(text=f"{name} results")
+        self.show_picks(m)
+        s = self.store.stats(m, self.shown_kind(), self.pick)   # from here on, only the chosen coin
+        pnl = s.get("pnl", 0.0)
         self.table.delete(*self.table.get_children())
         rows = self.store.recent(m)
         for r in rows:
@@ -1208,6 +1216,28 @@ class App(tk.Tk):
         self.show_ways()
         self.draw_curve()
 
+    def show_picks(self, mode):
+        """Buttons for All and each coin with bets, shown once there is more than one coin."""
+        coins = self.store.coins(mode)
+        if self.pick not in coins:
+            self.pick = None
+        if self.picks != coins:
+            self.picks = coins
+            for w in self.pick_bar.winfo_children():
+                w.destroy()
+            self.pick_btns = {}
+            for c in [None, *coins] if len(coins) > 1 else []:
+                b = self.pick_btns[c] = self.button(self.pick_bar, COINS.get(c, c) if c else "All coins",
+                                                    lambda c=c: self.choose(c))
+                b.config(padx=self.px(10), pady=self.px(5))
+                b.pack(side="left", padx=(self.px(6), 0))
+        for c, b in self.pick_btns.items():
+            b.config(bg=TEXT if c == self.pick else FIELD, fg=BG if c == self.pick else TEXT)
+
+    def choose(self, coin):
+        self.pick = coin
+        self.refresh_history()
+
     def odds(self, r):
         """The bot's own odds for the side it bought, when it bought."""
         if r["odds"] is not None:
@@ -1220,7 +1250,7 @@ class App(tk.Tk):
         m = self.mode.get()
         n = 0
         for k, cells in self.ways.items():
-            s = self.store.stats(m, k)
+            s = self.store.stats(m, k, self.pick)
             if k == "wait":
                 n = s["n"]
             vals = ("0", "-", "-", "-", "-") if not s["n"] else (

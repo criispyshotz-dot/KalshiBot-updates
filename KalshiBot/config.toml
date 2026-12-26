@@ -1,5 +1,5 @@
 # ---- What to trade ----
-# Others: KXETH15M KXSOL15M KXXRP15M KXDOGE15M ... BTC has the most liquidity.
+# Others: KXETH15M KXSOL15M KXXRP15M KXDOGE15M KXZEC15M ... BTC has the most liquidity.
 series = ["KXBTC15M"]
 
 # ---- Money limits ----

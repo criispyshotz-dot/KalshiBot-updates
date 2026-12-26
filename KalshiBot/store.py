@@ -126,17 +126,28 @@ class Store:
         return self.run("SELECT * FROM trades WHERE mode=? AND status!='none' ORDER BY id DESC LIMIT ?",
                         mode, limit).fetchall()
 
-    def equity(self, mode, kind=None):
+    @staticmethod
+    def of(coin):
+        """Matches one coin's markets, or every market."""
+        return f"KX{coin}15M-%" if coin else "%"
+
+    def coins(self, mode):
+        """Coins with at least one bet, most bets first."""
+        rows = self.run("SELECT substr(ticker, 3, instr(ticker, '15M-') - 3) c FROM trades WHERE mode=? AND "
+                        "status!='none' AND ticker LIKE 'KX%15M-%' GROUP BY c ORDER BY COUNT(*) DESC, c", mode)
+        return [r["c"] for r in rows]
+
+    def equity(self, mode, kind=None, coin=None):
         out, total = [0.0], 0.0
-        for r in self.run("SELECT pnl FROM trades WHERE mode=? AND status='settled' AND kind LIKE ? ORDER BY id",
-                          mode, kind or "%"):
+        for r in self.run("SELECT pnl FROM trades WHERE mode=? AND status='settled' AND kind LIKE ? "
+                          "AND ticker LIKE ? ORDER BY id", mode, kind or "%", self.of(coin)):
             total += r["pnl"]
             out.append(total)
         return out
 
-    def stats(self, mode, kind=None):
-        rows = self.run("SELECT * FROM trades WHERE mode=? AND status='settled' AND kind LIKE ?",
-                        mode, kind or "%").fetchall()
+    def stats(self, mode, kind=None, coin=None):
+        rows = self.run("SELECT * FROM trades WHERE mode=? AND status='settled' AND kind LIKE ? "
+                        "AND ticker LIKE ?", mode, kind or "%", self.of(coin)).fetchall()
         n = len(rows)
         if not n:
             return {"n": 0, "t": 0.0, "pass": False}

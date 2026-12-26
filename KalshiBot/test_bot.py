@@ -791,3 +791,22 @@ def test_backfill_runs_once_and_settling_is_paced(tmp_path):
     assert len(asked) == 30 and not st.unsettled()
     i = st.begin("paper", "OPEN", "yes", 1, .5, 0, .6, .1); st.filled(i, 1, .5, 0); st.look("ZZ", 300, 1, .5, .51, None, "x")
     assert st.unsettled()[0] == "OPEN"
+
+
+# ---------- 7.2: Zcash and a score per coin ----------
+def test_scores_per_coin(tmp_path):
+    st = Store(tmp_path / "c.db")
+    for i, (coin, kind, won) in enumerate((("XRP", "take", 0), ("XRP", "wait", 1), ("ZEC", "wait", 0), ("BTC", "take", 1), ("XRP", "wait", 1))):
+        t = f"KX{coin}15M-{i}"; x = st.begin("live", t, "yes", 1, .6, 0, .7, .1, .7, kind=kind); st.filled(x, 1, .6, 0); st.settle(t, float(won))
+    assert st.coins("live") == ["XRP", "BTC", "ZEC"] and st.coins("paper") == []
+    assert st.stats("live")["n"] == 5 and st.stats("live", None, "XRP")["n"] == 3
+    s = st.stats("live", "wait", "XRP"); assert (s["n"], s["wins"]) == (2, 2) and s["pnl"] == pytest.approx(.8)
+    assert st.equity("live", None, "ZEC") == [0, pytest.approx(-.6)] and st.stats("live", "take", "ZEC")["n"] == 0
+    assert sum(st.stats("live", None, c)["pnl"] for c in st.coins("live")) == pytest.approx(st.stats("live")["pnl"])
+
+
+def test_zcash_names():
+    A = app_module(); from feed import coin_of
+    assert index_id("KXZEC15M") == "ZECUSD_RTI" and coin_of("KXZEC15M") == "ZEC" and A.COINS["ZEC"] == "Zcash"
+    raw = {x[0]: A.shown(CFG, x) for x in A.MONEY + A.TRADING}
+    assert A.parse_settings(raw, ["ZEC"])["series"] == ["KXZEC15M"] and B.money(803.1) == "$803.10"

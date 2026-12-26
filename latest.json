@@ -1,10 +1,9 @@
 {
-  "version": 10,
-  "name": "7.1",
-  "sha256": "82e352855c298e9f433b2b34cf126fcbe61e6f23b62354d4db16e5fa06ecd71e",
+  "version": 11,
+  "name": "7.2",
+  "sha256": "8071e7ace9d081243f7239e74709938378b7bd4b4bbada3bcf3a5d7540137023",
   "notes": [
-    "New Skipped page: windows it didn't bet on, why it passed, and how they ended",
-    "Shows what buying the favorite anyway would have made or lost",
-    "Fills in windows from prices it already recorded"
+    "Added Zcash",
+    "Results page: pick a coin to see its own score"
   ]
 }
